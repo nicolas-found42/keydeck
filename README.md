@@ -1,5 +1,7 @@
 # KeyDeck
 
+<img src="Resources/Brand/KeyDeck.png" width="96" height="96" alt="KeyDeck Pocket Key Fan app icon">
+
 KeyDeck is a native macOS menu bar app for managing API keys for coding agents and other tools. Keep several labeled keys per provider, see which key is active, and check remaining usage where the provider reports it. Your tools connect directly to their providers.
 
 [Quick start](#quick-start) · [Learn](#learn) · [Guides](#guides) · [Reference](#reference)
