@@ -1,0 +1,36 @@
+# SwiftPM and Xcode output
+/.build/
+/.swiftpm/
+/DerivedData/
+xcuserdata/
+*.xcuserstate
+*.app/
+*.dSYM/
+
+# macOS metadata
+.DS_Store
+
+# Local credentials and signing material
+.env
+.env.*
+!.env.example
+.netrc
+*.key
+*.pem
+*.p8
+*.p12
+*.pfx
+*.keychain
+*.keychain-db
+
+# KeyDeck runtime files and provider config copied into this checkout
+/.config/keydeck/
+/.config/opencode/
+/.hermes/
+/manifest.json
+.zshenv
+env.zsh
+.env.zsh.tmp.*
+zshenv.backup
+go-api-key
+opencode.json

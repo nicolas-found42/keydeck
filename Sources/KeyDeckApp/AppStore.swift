@@ -1,0 +1,404 @@
+import Foundation
+import KeyDeckCore
+import Observation
+import os
+
+@Observable
+final class AccountDraft {
+    var providerID: UUID
+    var providerName: String
+    var existing: AccountEntry?
+    var label: String
+    var apiKey: String = ""
+    var enabled: Bool
+
+    init(providerID: UUID, providerName: String, existing: AccountEntry?) {
+        self.providerID = providerID
+        self.providerName = providerName
+        self.existing = existing
+        self.label = existing?.label ?? ""
+        self.enabled = existing?.enabled ?? true
+    }
+}
+
+@Observable
+final class ProviderDraft {
+    var existing: ProviderConfig?
+    var kind: ProviderKind
+    var name: String
+    var primaryEnvVar: String
+    var secondaryEnvVarsText: String
+    var exportNumberedSiblings: Bool
+    var autoSwapEnabled: Bool
+    var threshold: Int
+
+    init(existing: ProviderConfig?) {
+        self.existing = existing
+        self.kind = existing?.kind ?? .custom
+        self.name = existing?.name ?? ""
+        self.primaryEnvVar = existing?.primaryEnvVar ?? ""
+        self.secondaryEnvVarsText = (existing?.secondaryEnvVars ?? []).joined(separator: ", ")
+        self.exportNumberedSiblings = existing?.exportNumberedSiblings ?? false
+        self.autoSwapEnabled = existing?.autoSwapEnabled ?? false
+        self.threshold = existing?.autoSwapThresholdPercent ?? 99
+    }
+}
+
+@Observable
+final class ImportDraft {
+    var discovered: [DiscoveredEnvKey]
+    var selectedIDs: Set<String>
+
+    init(discovered: [DiscoveredEnvKey]) {
+        self.discovered = discovered
+        self.selectedIDs = Set(discovered.map(\.id))
+    }
+}
+
+@Observable
+final class AppStore {
+    private static let logger = Logger(subsystem: "com.keydeck.app", category: "store")
+
+    var manifest: AppManifest
+    var snapshots: [UUID: UsageSnapshot] = [:]
+    var lastSyncResult: EnvSyncResult?
+    var shadowingWarnings: [ShadowingWarning] = []
+    var recentEvents: [String] = []
+    var isRefreshing = false
+    var statusError: String?
+
+    // UI selection & sheet drafts (held here so zero @State macros are needed)
+    var selectedProviderID: UUID?
+    var providerDraft: ProviderDraft?
+    var accountDraft: AccountDraft?
+    var importDraft: ImportDraft?
+
+    private let vault: any SecretVault
+    private let syncEngine: EnvSyncEngine
+    private let swapEngine: QuotaSwapEngine
+    private let fetcher: UsageFetcher
+    private var refreshTask: Task<Void, Never>?
+
+    init(
+        vault: any SecretVault = KeychainVault(),
+        syncEngine: EnvSyncEngine = EnvSyncEngine(),
+        swapEngine: QuotaSwapEngine = QuotaSwapEngine(),
+        fetcher: UsageFetcher = UsageFetcher()
+    ) {
+        self.vault = vault
+        self.syncEngine = syncEngine
+        self.swapEngine = swapEngine
+        self.fetcher = fetcher
+        self.manifest = syncEngine.loadManifest()
+        refreshShadowingWarnings()
+    }
+
+    func startBackgroundRefresh() {
+        refreshTask?.cancel()
+        refreshTask = Task { [weak self] in
+            guard let self else { return }
+            // Re-apply launchctl setenv on launch so GUI apps have keys after reboot
+            if self.manifest.autoSyncEnv && self.hasAnyAccount {
+                self.syncNow()
+            }
+            await self.refreshAllUsage()
+            while !Task.isCancelled {
+                let interval = max(30, self.manifest.refreshIntervalSeconds)
+                try? await Task.sleep(for: .seconds(interval))
+                guard !Task.isCancelled else { break }
+                await self.refreshAllUsage()
+            }
+        }
+    }
+
+    var hasAnyAccount: Bool {
+        manifest.providers.contains(where: { !$0.accounts.isEmpty })
+    }
+
+    // MARK: - Provider & Account CRUD
+
+    func addProvider(
+        kind: ProviderKind,
+        name: String,
+        primaryEnvVar: String,
+        secondaryEnvVars: [String],
+        exportNumberedSiblings: Bool,
+        autoSwapEnabled: Bool,
+        autoSwapThresholdPercent: Int = 99
+    ) -> ProviderConfig {
+        let provider = ProviderConfig(
+            kind: kind,
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            primaryEnvVar: primaryEnvVar.trimmingCharacters(in: .whitespacesAndNewlines),
+            secondaryEnvVars: secondaryEnvVars
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty },
+            exportNumberedSiblings: exportNumberedSiblings,
+            autoSwapEnabled: autoSwapEnabled,
+            autoSwapThresholdPercent: autoSwapThresholdPercent
+        )
+        manifest.providers.append(provider)
+        persistAndSync()
+        return provider
+    }
+
+    func updateProvider(_ updated: ProviderConfig) {
+        guard let idx = manifest.providers.firstIndex(where: { $0.id == updated.id }) else { return }
+        manifest.providers[idx] = updated
+        persistAndSync()
+    }
+
+    func deleteProvider(id: UUID) {
+        guard let idx = manifest.providers.firstIndex(where: { $0.id == id }) else { return }
+        let removed = manifest.providers.remove(at: idx)
+        for account in removed.accounts {
+            try? vault.deleteSecret(for: account.id)
+            snapshots.removeValue(forKey: account.id)
+        }
+        persistAndSync()
+    }
+
+    func addAccount(to providerID: UUID, label: String, apiKey: String) {
+        guard let idx = manifest.providers.firstIndex(where: { $0.id == providerID }) else { return }
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else { return }
+
+        let account = AccountEntry(
+            label: label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "Account \(manifest.providers[idx].accounts.count + 1)"
+                : label.trimmingCharacters(in: .whitespacesAndNewlines),
+            keyHint: AccountEntry.makeHint(from: trimmedKey)
+        )
+
+        do {
+            try vault.setSecret(trimmedKey, for: account.id)
+            manifest.providers[idx].accounts.append(account)
+            if manifest.providers[idx].activeAccountID == nil {
+                manifest.providers[idx].activeAccountID = account.id
+            }
+            recordEvent("Added \(account.label) to \(manifest.providers[idx].name)")
+            persistAndSync()
+            let provider = manifest.providers[idx]
+            Task { await refreshUsage(for: provider, account: account) }
+        } catch {
+            statusError = error.localizedDescription
+        }
+    }
+
+    func updateAccount(
+        providerID: UUID,
+        accountID: UUID,
+        label: String,
+        newAPIKey: String?,
+        enabled: Bool
+    ) {
+        guard let pIdx = manifest.providers.firstIndex(where: { $0.id == providerID }),
+              let aIdx = manifest.providers[pIdx].accounts.firstIndex(where: { $0.id == accountID })
+        else { return }
+
+        manifest.providers[pIdx].accounts[aIdx].label = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        manifest.providers[pIdx].accounts[aIdx].enabled = enabled
+
+        if let newAPIKey {
+            let trimmed = newAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                do {
+                    try vault.setSecret(trimmed, for: accountID)
+                    manifest.providers[pIdx].accounts[aIdx].keyHint = AccountEntry.makeHint(from: trimmed)
+                } catch {
+                    statusError = error.localizedDescription
+                    return
+                }
+            }
+        }
+
+        // If the active account was disabled, fall back to the first enabled account
+        if manifest.providers[pIdx].activeAccountID == accountID && !enabled {
+            manifest.providers[pIdx].activeAccountID = manifest.providers[pIdx].accounts.first(where: \.enabled)?.id
+        }
+
+        persistAndSync()
+        let provider = manifest.providers[pIdx]
+        let account = manifest.providers[pIdx].accounts[aIdx]
+        Task { await refreshUsage(for: provider, account: account) }
+    }
+
+    func deleteAccount(providerID: UUID, accountID: UUID) {
+        guard let pIdx = manifest.providers.firstIndex(where: { $0.id == providerID }) else { return }
+        manifest.providers[pIdx].accounts.removeAll { $0.id == accountID }
+        try? vault.deleteSecret(for: accountID)
+        snapshots.removeValue(forKey: accountID)
+        if manifest.providers[pIdx].activeAccountID == accountID {
+            manifest.providers[pIdx].activeAccountID = manifest.providers[pIdx].accounts.first(where: \.enabled)?.id
+        }
+        persistAndSync()
+    }
+
+    func setActiveAccount(providerID: UUID, accountID: UUID, reason: String? = nil) {
+        guard let pIdx = manifest.providers.firstIndex(where: { $0.id == providerID }),
+              let account = manifest.providers[pIdx].accounts.first(where: { $0.id == accountID })
+        else { return }
+
+        manifest.providers[pIdx].activeAccountID = accountID
+        manifest.providers[pIdx].accounts = manifest.providers[pIdx].accounts.map { item in
+            var copy = item
+            if copy.id == accountID { copy.enabled = true }
+            return copy
+        }
+        recordEvent(reason ?? "Switched \(manifest.providers[pIdx].name) active key to \(account.label)")
+        persistAndSync()
+    }
+
+    func secret(for accountID: UUID) -> String? {
+        try? vault.secret(for: accountID)
+    }
+
+    // MARK: - Import from ~/.zshenv
+
+    func scanZshenv() -> [DiscoveredEnvKey] {
+        syncEngine.scanZshenvForKeys()
+    }
+
+    func importDiscoveredKeys(_ keys: [DiscoveredEnvKey]) {
+        for item in keys {
+            if let existingIdx = manifest.providers.firstIndex(where: {
+                $0.primaryEnvVar.caseInsensitiveCompare(item.envVar) == .orderedSame
+                    || $0.secondaryEnvVars.contains(where: { $0.caseInsensitiveCompare(item.envVar) == .orderedSame })
+                    || ($0.kind == item.suggestedKind && item.suggestedKind != .custom)
+            }) {
+                let providerID = manifest.providers[existingIdx].id
+                let existingSecrets = manifest.providers[existingIdx].accounts.compactMap { try? vault.secret(for: $0.id) }
+                if existingSecrets.contains(item.value) {
+                    continue
+                }
+                let label = manifest.providers[existingIdx].accounts.isEmpty ? "Primary" : "Imported (\(item.envVar))"
+                addAccount(to: providerID, label: label, apiKey: item.value)
+            } else {
+                let created = addProvider(
+                    kind: item.suggestedKind,
+                    name: item.suggestedName,
+                    primaryEnvVar: item.envVar,
+                    secondaryEnvVars: [],
+                    exportNumberedSiblings: false,
+                    autoSwapEnabled: false
+                )
+                addAccount(to: created.id, label: "Primary", apiKey: item.value)
+            }
+        }
+    }
+
+    // MARK: - Usage Refresh & 99% Sticky Auto-Swap
+
+    func refreshAllUsage() async {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
+
+        let allSecrets: [UUID: String]
+        do {
+            allSecrets = try vault.allSecrets()
+        } catch {
+            statusError = error.localizedDescription
+            return
+        }
+
+        let jobs: [(ProviderConfig, AccountEntry, String)] = manifest.providers.flatMap { provider in
+            provider.accounts.compactMap { account in
+                guard let key = allSecrets[account.id] else { return nil }
+                return (provider, account, key)
+            }
+        }
+
+        let results: [UsageSnapshot] = await withTaskGroup(of: UsageSnapshot.self) { group in
+            for (provider, account, key) in jobs {
+                group.addTask { [fetcher] in
+                    await fetcher.fetchUsage(provider: provider, account: account, apiKey: key)
+                }
+            }
+            var collected: [UsageSnapshot] = []
+            for await snap in group {
+                collected.append(snap)
+            }
+            return collected
+        }
+
+        for snap in results {
+            snapshots[snap.accountID] = snap
+        }
+
+        evaluateAutoSwaps()
+    }
+
+    func refreshUsage(for provider: ProviderConfig, account: AccountEntry) async {
+        guard let key = try? vault.secret(for: account.id) else { return }
+        let snap = await fetcher.fetchUsage(provider: provider, account: account, apiKey: key)
+        snapshots[account.id] = snap
+        evaluateAutoSwaps()
+    }
+
+    private func evaluateAutoSwaps() {
+        var didSwap = false
+        for idx in manifest.providers.indices {
+            let provider = manifest.providers[idx]
+            if let decision = swapEngine.evaluate(provider: provider, snapshots: snapshots) {
+                manifest.providers[idx].activeAccountID = decision.toAccountID
+                recordEvent("Auto-swap (99%): \(decision.reason)")
+                Self.logger.notice("Auto-swap triggered: \(decision.reason, privacy: .public)")
+                didSwap = true
+            }
+        }
+        if didSwap {
+            persistAndSync()
+        }
+    }
+
+    // MARK: - Persistence & Env Sync
+
+    func persistAndSync() {
+        do {
+            try syncEngine.saveManifest(manifest)
+            if manifest.autoSyncEnv {
+                syncNow()
+            } else {
+                refreshShadowingWarnings()
+            }
+        } catch {
+            statusError = error.localizedDescription
+        }
+    }
+
+    func syncNow() {
+        do {
+            let secrets = try vault.allSecrets()
+            let result = try syncEngine.sync(
+                providers: manifest.providers,
+                secrets: secrets,
+                updateLaunchctl: true
+            )
+            lastSyncResult = result
+            statusError = nil
+            refreshShadowingWarnings()
+        } catch {
+            statusError = error.localizedDescription
+        }
+    }
+
+    func refreshShadowingWarnings() {
+        var vars = Set<String>()
+        for p in manifest.providers {
+            if !p.primaryEnvVar.isEmpty { vars.insert(p.primaryEnvVar) }
+            for s in p.secondaryEnvVars where !s.isEmpty { vars.insert(s) }
+        }
+        shadowingWarnings = syncEngine.detectShadowingWarnings(managedEnvVars: vars)
+    }
+
+    private func recordEvent(_ message: String) {
+        let formatter = DateFormatter()
+        formatter.timeStyle = .short
+        let entry = "[\(formatter.string(from: Date()))] \(message)"
+        recentEvents.insert(entry, at: 0)
+        if recentEvents.count > 20 {
+            recentEvents.removeLast(recentEvents.count - 20)
+        }
+    }
+}
