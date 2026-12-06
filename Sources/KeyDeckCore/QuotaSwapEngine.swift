@@ -30,7 +30,7 @@ public struct QuotaSwapEngine: Sendable {
     ) -> SwapDecision? {
         guard provider.autoSwapEnabled else { return nil }
 
-        let enabledAccounts = provider.accounts.filter(\.enabled)
+        let enabledAccounts = provider.accounts.filter { $0.enabled && !$0.isUsageOnly }
         guard enabledAccounts.count >= 2 else { return nil }
 
         guard let active = provider.activeAccount, active.enabled else { return nil }

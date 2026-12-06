@@ -68,10 +68,11 @@ public struct EnvSyncEngine: Sendable {
         }
 
         for provider in providers {
-            let enabledAccounts = provider.accounts.filter(\.enabled)
+            let enabledAccounts = provider.accounts.filter { $0.enabled && !$0.isUsageOnly }
             guard let active = provider.activeAccount,
                   let activeSecret = secrets[active.id],
-                  !activeSecret.isEmpty
+                  !activeSecret.isEmpty,
+                  provider.kind != .metaMuse || !activeSecret.hasPrefix("dca:")
             else {
                 continue
             }
@@ -86,7 +87,7 @@ public struct EnvSyncEngine: Sendable {
                 let orderedRest = enabledAccounts
                     .filter { $0.id != active.id }
                     .compactMap { secrets[$0.id] }
-                    .filter { !$0.isEmpty }
+                    .filter { !$0.isEmpty && (provider.kind != .metaMuse || !$0.hasPrefix("dca:")) }
 
                 let siblingBases = provider.secondaryEnvVars.isEmpty
                     ? [provider.primaryEnvVar]
@@ -314,6 +315,9 @@ public struct EnvSyncEngine: Sendable {
             if manifest.providers[idx].kind == .mistral && manifest.providers[idx].name == "Mistral" {
                 manifest.providers[idx].name = ProviderKind.mistral.displayName
             }
+            if manifest.providers[idx].kind == .metaMuse && manifest.providers[idx].name == "Meta Muse" {
+                manifest.providers[idx].name = ProviderKind.metaMuse.displayName
+            }
         }
         // Migrate legacy 3-minute default to 10-minute auto-refresh
         if manifest.refreshIntervalSeconds == 180 {
@@ -369,6 +373,10 @@ public struct EnvSyncEngine: Sendable {
             return (.groq, ProviderKind.groq.displayName)
         case "META_MUSE_API_KEY", "META_API_KEY":
             return (.metaMuse, ProviderKind.metaMuse.displayName)
+        case "TINYFISH_API_KEY":
+            return (.tinyFish, ProviderKind.tinyFish.displayName)
+        case "KEENABLE_API_KEY":
+            return (.keenable, ProviderKind.keenable.displayName)
         default:
             let pretty = name
                 .replacingOccurrences(of: "_API_KEY", with: "")

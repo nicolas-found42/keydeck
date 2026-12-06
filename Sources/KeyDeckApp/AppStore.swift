@@ -101,12 +101,12 @@ final class AppStore {
             if self.manifest.autoSyncEnv && self.hasAnyAccount {
                 self.syncNow()
             }
-            await self.refreshAllUsage()
+            await self.refreshAllUsage(includeInactiveGroq: false)
             while !Task.isCancelled {
                 let interval = max(30, self.manifest.refreshIntervalSeconds)
                 try? await Task.sleep(for: .seconds(interval))
                 guard !Task.isCancelled else { break }
-                await self.refreshAllUsage()
+                await self.refreshAllUsage(includeInactiveGroq: false)
             }
         }
     }
@@ -163,17 +163,19 @@ final class AppStore {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedKey.isEmpty else { return }
 
+        let usageOnly = manifest.providers[idx].kind == .metaMuse && trimmedKey.hasPrefix("dca:")
         let account = AccountEntry(
             label: label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "Account \(manifest.providers[idx].accounts.count + 1)"
                 : label.trimmingCharacters(in: .whitespacesAndNewlines),
-            keyHint: AccountEntry.makeHint(from: trimmedKey)
+            keyHint: usageOnly ? "Meta device session" : AccountEntry.makeHint(from: trimmedKey),
+            usageOnly: usageOnly ? true : nil
         )
 
         do {
             try vault.setSecret(trimmedKey, for: account.id)
             manifest.providers[idx].accounts.append(account)
-            if manifest.providers[idx].activeAccountID == nil {
+            if manifest.providers[idx].activeAccountID == nil && !usageOnly {
                 manifest.providers[idx].activeAccountID = account.id
             }
             recordEvent("Added \(account.label) to \(manifest.providers[idx].name)")
@@ -204,7 +206,9 @@ final class AppStore {
             if !trimmed.isEmpty {
                 do {
                     try vault.setSecret(trimmed, for: accountID)
-                    manifest.providers[pIdx].accounts[aIdx].keyHint = AccountEntry.makeHint(from: trimmed)
+                    let usageOnly = manifest.providers[pIdx].kind == .metaMuse && trimmed.hasPrefix("dca:")
+                    manifest.providers[pIdx].accounts[aIdx].keyHint = usageOnly ? "Meta device session" : AccountEntry.makeHint(from: trimmed)
+                    manifest.providers[pIdx].accounts[aIdx].usageOnly = usageOnly ? true : nil
                 } catch {
                     statusError = error.localizedDescription
                     return
@@ -212,9 +216,12 @@ final class AppStore {
             }
         }
 
-        // If the active account was disabled, fall back to the first enabled account
-        if manifest.providers[pIdx].activeAccountID == accountID && !enabled {
-            manifest.providers[pIdx].activeAccountID = manifest.providers[pIdx].accounts.first(where: \.enabled)?.id
+        // Move the active slot to the next eligible API key if this entry can no longer export.
+        let accountCanExport = enabled && !manifest.providers[pIdx].accounts[aIdx].isUsageOnly
+        if manifest.providers[pIdx].activeAccountID == accountID && !accountCanExport {
+            manifest.providers[pIdx].activeAccountID = manifest.providers[pIdx].accounts.first {
+                $0.enabled && !$0.isUsageOnly
+            }?.id
         }
 
         persistAndSync()
@@ -229,14 +236,17 @@ final class AppStore {
         try? vault.deleteSecret(for: accountID)
         snapshots.removeValue(forKey: accountID)
         if manifest.providers[pIdx].activeAccountID == accountID {
-            manifest.providers[pIdx].activeAccountID = manifest.providers[pIdx].accounts.first(where: \.enabled)?.id
+            manifest.providers[pIdx].activeAccountID = manifest.providers[pIdx].accounts.first {
+                $0.enabled && !$0.isUsageOnly
+            }?.id
         }
         persistAndSync()
     }
 
     func setActiveAccount(providerID: UUID, accountID: UUID, reason: String? = nil) {
         guard let pIdx = manifest.providers.firstIndex(where: { $0.id == providerID }),
-              let account = manifest.providers[pIdx].accounts.first(where: { $0.id == accountID })
+              let account = manifest.providers[pIdx].accounts.first(where: { $0.id == accountID }),
+              !account.isUsageOnly
         else { return }
 
         manifest.providers[pIdx].activeAccountID = accountID
@@ -259,13 +269,66 @@ final class AppStore {
         syncEngine.scanZshenvForKeys()
     }
 
+    func importMuseAllowanceFromStdin() {
+        let data = FileHandle.standardInput.readDataToEndOfFile()
+        guard let token = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              token.hasPrefix("dca:"), token.count > 4,
+              let provider = manifest.providers.first(where: { $0.kind == .metaMuse }) else {
+            recordEvent("Muse subscription import requires a Meta provider and a device token")
+            return
+        }
+        do {
+            let secrets = try vault.allSecrets()
+            if provider.accounts.contains(where: { $0.isUsageOnly && secrets[$0.id] == token }) { return }
+            addAccount(to: provider.id, label: "Muse Code subscription", apiKey: token)
+        } catch {
+            recordEvent("Could not open Keychain for the Muse subscription import")
+        }
+    }
+
+    func importServiceKeysFromEnvironment() {
+        let environment = ProcessInfo.processInfo.environment
+        let keys = [ProviderKind.tinyFish, .keenable].compactMap { kind -> DiscoveredEnvKey? in
+            let variable = kind.defaultPrimaryEnvVar
+            guard let value = environment[variable]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !value.isEmpty else { return nil }
+            return DiscoveredEnvKey(envVar: variable, value: value, suggestedKind: kind, suggestedName: kind.displayName)
+        }
+        guard !keys.isEmpty else {
+            recordEvent("No TinyFish or Keenable keys were supplied for import")
+            return
+        }
+
+        let importable = keys.filter { item in
+            let providers = manifest.providers.filter { $0.kind == item.suggestedKind }
+            return providers.isEmpty || providers.contains {
+                $0.primaryEnvVar == item.envVar || $0.secondaryEnvVars.contains(item.envVar)
+            }
+        }
+        importDiscoveredKeys(importable)
+
+        do {
+            let exports = Dictionary(uniqueKeysWithValues: syncEngine.buildExports(
+                providers: manifest.providers, secrets: try vault.allSecrets()
+            ))
+            for key in keys where exports[key.envVar] != key.value {
+                recordEvent("\(key.envVar) does not match an active KeyDeck export")
+            }
+        } catch {
+            recordEvent("Could not verify the imported Keychain keys")
+        }
+    }
+
     func importDiscoveredKeys(_ keys: [DiscoveredEnvKey]) {
         for item in keys {
-            if let existingIdx = manifest.providers.firstIndex(where: {
+            let envMatch = manifest.providers.firstIndex(where: {
                 $0.primaryEnvVar.caseInsensitiveCompare(item.envVar) == .orderedSame
                     || $0.secondaryEnvVars.contains(where: { $0.caseInsensitiveCompare(item.envVar) == .orderedSame })
-                    || ($0.kind == item.suggestedKind && item.suggestedKind != .custom)
-            }) {
+            })
+            let kindMatch = manifest.providers.firstIndex {
+                $0.kind == item.suggestedKind && item.suggestedKind != .custom
+            }
+            if let existingIdx = envMatch ?? kindMatch {
                 let providerID = manifest.providers[existingIdx].id
                 let existingSecrets = manifest.providers[existingIdx].accounts.compactMap { try? vault.secret(for: $0.id) }
                 if existingSecrets.contains(item.value) {
@@ -289,7 +352,7 @@ final class AppStore {
 
     // MARK: - Usage Refresh & 99% Sticky Auto-Swap
 
-    func refreshAllUsage() async {
+    func refreshAllUsage(includeInactiveGroq: Bool = true) async {
         guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
@@ -304,6 +367,11 @@ final class AppStore {
 
         let jobs: [(ProviderConfig, AccountEntry, String)] = manifest.providers.flatMap { provider in
             provider.accounts.compactMap { account in
+                if account.isUsageOnly && !account.enabled { return nil }
+                if provider.kind == .groq,
+                   !account.enabled || (!includeInactiveGroq && account.id != provider.activeAccount?.id) {
+                    return nil
+                }
                 guard let key = allSecrets[account.id] else { return nil }
                 return (provider, account, key)
             }
@@ -330,6 +398,7 @@ final class AppStore {
     }
 
     func refreshUsage(for provider: ProviderConfig, account: AccountEntry) async {
+        if !account.enabled && (provider.kind == .groq || account.isUsageOnly) { return }
         guard let key = try? vault.secret(for: account.id) else { return }
         let snap = await fetcher.fetchUsage(provider: provider, account: account, apiKey: key)
         snapshots[account.id] = snap

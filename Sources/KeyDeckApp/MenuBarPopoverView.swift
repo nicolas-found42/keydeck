@@ -153,7 +153,7 @@ private struct ProviderPopoverCard: View {
                                 .foregroundStyle(theme.secondary)
                         }
                         Spacer()
-                        if !isActive {
+                        if !isActive && !account.isUsageOnly {
                             Button("Use") {
                                 store.setActiveAccount(providerID: provider.id, accountID: account.id)
                             }

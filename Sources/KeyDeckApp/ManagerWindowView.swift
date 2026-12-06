@@ -453,7 +453,7 @@ private struct AccountCard: View {
 
                     Spacer()
 
-                    if !isActive {
+                    if !isActive && !account.isUsageOnly {
                         Button("Set Active") {
                             store.setActiveAccount(providerID: provider.id, accountID: account.id)
                         }
@@ -462,16 +462,18 @@ private struct AccountCard: View {
                         .help("Make \(account.label) the active key exported to ~/.zshenv and launchctl setenv")
                     }
 
-                    Button {
-                        if let secret = store.secret(for: account.id) {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(secret, forType: .string)
+                    if !account.isUsageOnly {
+                        Button {
+                            if let secret = store.secret(for: account.id) {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(secret, forType: .string)
+                            }
+                        } label: {
+                            Image(systemName: "doc.on.doc")
                         }
-                    } label: {
-                        Image(systemName: "doc.on.doc")
+                        .buttonStyle(.borderless)
+                        .help("Copy this API key to the clipboard")
                     }
-                    .buttonStyle(.borderless)
-                    .help("Copy this API key to the clipboard")
 
                     Button {
                         onEdit()

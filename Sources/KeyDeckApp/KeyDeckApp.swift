@@ -5,6 +5,15 @@ import SwiftUI
 struct KeyDeckApp: App {
     private let store = AppStore()
 
+    init() {
+        if CommandLine.arguments.contains("--import-service-keys") {
+            store.importServiceKeysFromEnvironment()
+        }
+        if CommandLine.arguments.contains("--import-muse-allowance-from-stdin") {
+            store.importMuseAllowanceFromStdin()
+        }
+    }
+
     var body: some Scene {
         Window("KeyDeck", id: "manager") {
             ManagerWindowView(store: store)

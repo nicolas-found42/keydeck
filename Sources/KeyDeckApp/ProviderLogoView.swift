@@ -80,6 +80,12 @@ struct ProviderTheme {
                 secondary: Color(red: 0.22, green: 0.74, blue: 0.97),
                 badgeFill: Color(red: 0.92, green: 0.96, blue: 1.0)
             )
+        case .tinyFish, .keenable:
+            return ProviderTheme(
+                primary: .accentColor,
+                secondary: .accentColor.opacity(0.65),
+                badgeFill: .accentColor.opacity(0.12)
+            )
         case .custom:
             return ProviderTheme(
                 primary: Color(red: 0.08, green: 0.72, blue: 0.65),

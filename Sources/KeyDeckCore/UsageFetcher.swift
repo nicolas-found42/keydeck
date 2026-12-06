@@ -38,6 +38,8 @@ public struct UsageFetcher: Sendable {
             return await fetchGroq(accountID: account.id, apiKey: trimmedKey)
         case .metaMuse:
             return await fetchMetaMuse(accountID: account.id, apiKey: trimmedKey)
+        case .tinyFish, .keenable:
+            return await fetchWallet(accountID: account.id, provider: provider.kind, apiKey: trimmedKey)
         case .mistral:
             return await fetchMistral(accountID: account.id, apiKey: trimmedKey)
         case .custom:
@@ -810,143 +812,264 @@ public struct UsageFetcher: Sendable {
         )
     }
 
-    // MARK: - Groq (Key Health Check)
+    // MARK: - Groq
 
     private func fetchGroq(accountID: UUID, apiKey: String) async -> UsageSnapshot {
-        guard let url = URL(string: "https://api.groq.com/openai/v1/models") else {
-            return UsageSnapshot(accountID: accountID, status: .error, errorMessage: "Invalid Groq URL")
-        }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 12
-        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        req.setValue("KeyDeck/1.0", forHTTPHeaderField: "User-Agent")
+        let model = "openai/gpt-oss-20b"
+        var request = URLRequest(url: URL(string: "https://api.groq.com/openai/v1/chat/completions")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 12
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "model": model,
+            "messages": [["role": "user", "content": "Ping"]],
+            "max_completion_tokens": 1,
+            "reasoning_effort": "low",
+        ])
 
         do {
-            let (data, response) = try await session.data(for: req)
+            let (_, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 return UsageSnapshot(accountID: accountID, status: .error, errorMessage: "No HTTP response")
             }
-            if http.statusCode == 401 {
-                return UsageSnapshot(accountID: accountID, status: .error, errorMessage: "Invalid API key (401)")
-            }
-            guard http.statusCode == 200 else {
-                return UsageSnapshot(accountID: accountID, status: .error, errorMessage: "HTTP \(http.statusCode)")
-            }
-            struct ModelsRoot: Decodable {
-                struct ModelItem: Decodable { let id: String }
-                let data: [ModelItem]?
-            }
-            let count = (try? JSONDecoder().decode(ModelsRoot.self, from: data))?.data?.count
-            let summary = count.map { "Key active · \($0) models (limits per-request only)" } ?? "Key active (limits per-request only)"
-            return UsageSnapshot(accountID: accountID, creditsSummary: summary, status: .ok)
+            return Self.parseGroqResponse(accountID: accountID, response: http, model: model)
         } catch {
             return UsageSnapshot(accountID: accountID, status: .error, errorMessage: error.localizedDescription)
         }
     }
 
-    // MARK: - Meta Muse
+    static func parseGroqResponse(
+        accountID: UUID,
+        response: HTTPURLResponse,
+        model: String,
+        now: Date = .now
+    ) -> UsageSnapshot {
+        let throttled = response.statusCode == 429
+        guard response.statusCode == 200 || throttled else {
+            return UsageSnapshot(
+                accountID: accountID,
+                status: .error,
+                errorMessage: "Groq usage check failed (HTTP \(response.statusCode))"
+            )
+        }
+
+        // Groq documents these windows as requests per day and tokens per minute.
+        let windows: [QuotaWindow] = [
+            ("requests", "Requests / day"),
+            ("tokens", "Tokens / minute"),
+        ].compactMap { field, label in
+            guard let limit = response.value(forHTTPHeaderField: "x-ratelimit-limit-\(field)").flatMap(Int.init),
+                  limit > 0,
+                  let remaining = response.value(forHTTPHeaderField: "x-ratelimit-remaining-\(field)").flatMap(Int.init)
+            else { return nil }
+
+            let reset = response.value(forHTTPHeaderField: "x-ratelimit-reset-\(field)")
+                .flatMap(parseGroqResetDuration)
+            return QuotaWindow(
+                id: "groq-\(field)",
+                label: label,
+                usedPercent: 100 * (1 - Double(remaining) / Double(limit)),
+                resetsAt: reset.map { now.addingTimeInterval($0) },
+                detailText: "\(max(0, remaining).formatted()) of \(limit.formatted()) left",
+                isRateLimited: remaining <= 0,
+                countsForAutoSwap: false
+            )
+        }
+
+        let status: AccountHealth
+        if throttled || windows.contains(where: \.isRateLimited) {
+            status = .rateLimited
+        } else if windows.isEmpty {
+            status = .unverified
+        } else {
+            status = windows.contains { $0.usedPercent >= 90 } ? .warning : .ok
+        }
+        let summary = windows.isEmpty ? "\(model) · Groq sent no quota headers" : "\(model) · Rate-limit sample"
+        return UsageSnapshot(accountID: accountID, fetchedAt: now, windows: windows, creditsSummary: summary, status: status)
+    }
+
+    private static func parseGroqResetDuration(_ value: String) -> TimeInterval? {
+        let part = /([0-9]+(?:\.[0-9]+)?)(ms|d|h|m|s)/
+        var remainder = value[...]
+        var seconds: TimeInterval = 0
+        while !remainder.isEmpty {
+            guard let match = remainder.prefixMatch(of: part), let amount = Double(match.1), amount.isFinite else {
+                return nil
+            }
+            let unit: TimeInterval = switch match.2 {
+            case "d": 86_400
+            case "h": 3_600
+            case "m": 60
+            case "ms": 0.001
+            default: 1
+            }
+            seconds += amount * unit
+            remainder = remainder[match.range.upperBound...]
+        }
+        return !value.isEmpty && seconds.isFinite ? seconds : nil
+    }
+
+    // MARK: - Meta Coding Plan
 
     private func fetchMetaMuse(accountID: UUID, apiKey: String) async -> UsageSnapshot {
-        // 1. Try Muse Code subscription endpoint if token is an OAuth access token
-        if let museCodeURL = URL(string: "https://api.meta.ai/muse-code/key") {
-            var mcReq = URLRequest(url: museCodeURL)
-            mcReq.httpMethod = "POST"
-            mcReq.timeoutInterval = 10
-            mcReq.httpBody = Data(#"{"onboard":false}"#.utf8)
-            mcReq.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-            mcReq.setValue("1.0.0", forHTTPHeaderField: "x-api-version")
-            mcReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            mcReq.setValue("KeyDeck/1.0", forHTTPHeaderField: "User-Agent")
-
-            if let (mcData, mcResp) = try? await session.data(for: mcReq),
-               let http = mcResp as? HTTPURLResponse,
-               http.statusCode == 200,
-               let parsed = Self.parseMetaMuseCodeResponse(accountID: accountID, data: mcData) {
-                return parsed
-            }
+        if apiKey.hasPrefix("dca:") {
+            return await fetchMuseAllowance(accountID: accountID, accessToken: apiKey)
         }
-
-        // 2. Standard Meta Model API key (LLM_...) health check — Meta does not expose a REST quota endpoint for LLM_ keys
-        guard let url = URL(string: "https://api.meta.ai/v1/models") else {
-            return UsageSnapshot(accountID: accountID, status: .error, errorMessage: "Invalid Meta API URL")
-        }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 12
-        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        req.setValue("KeyDeck/1.0", forHTTPHeaderField: "User-Agent")
+        // Subscription allowance is supplied to Muse Code's signed-in session.
+        // A Model API key can authenticate to /v1/models but cannot read that allowance.
+        var request = URLRequest(url: URL(string: "https://api.meta.ai/v1/models")!)
+        request.timeoutInterval = 12
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
         do {
-            let (data, response) = try await session.data(for: req)
+            let (_, response) = try await session.data(for: request)
             guard let http = response as? HTTPURLResponse else {
                 return UsageSnapshot(accountID: accountID, status: .error, errorMessage: "No HTTP response")
             }
-            if http.statusCode == 401 {
-                return UsageSnapshot(accountID: accountID, status: .error, errorMessage: "Invalid API key (401)")
+            guard http.statusCode == 200 else {
+                return UsageSnapshot(accountID: accountID, status: .error, errorMessage: "Meta API check failed (HTTP \(http.statusCode))")
+            }
+            return UsageSnapshot(
+                accountID: accountID,
+                creditsSummary: "Key active · Check subscription allowance with muse usage",
+                status: .unverified
+            )
+        } catch {
+            return UsageSnapshot(accountID: accountID, status: .error, errorMessage: error.localizedDescription)
+        }
+    }
+
+    private func fetchMuseAllowance(accountID: UUID, accessToken: String) async -> UsageSnapshot {
+        // This is the Muse Code device session's key exchange. Restrict it to an
+        // explicitly supplied device credential and never use a Model API key here.
+        var request = URLRequest(url: URL(string: "https://api.meta.ai/muse-code/key")!)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 12
+        request.httpBody = Data(#"{"onboard":false}"#.utf8)
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("1.0.0", forHTTPHeaderField: "x-api-version")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                return UsageSnapshot(accountID: accountID, status: .error, errorMessage: "No HTTP response")
             }
             guard http.statusCode == 200 else {
-                return UsageSnapshot(accountID: accountID, status: .error, errorMessage: "HTTP \(http.statusCode)")
+                return UsageSnapshot(accountID: accountID, status: .error, errorMessage: "Muse Code allowance check failed (HTTP \(http.statusCode))")
             }
-            struct ModelsRoot: Decodable {
-                struct ModelItem: Decodable { let id: String }
-                let data: [ModelItem]?
-            }
-            let models = (try? JSONDecoder().decode(ModelsRoot.self, from: data))?.data ?? []
-            let summary = models.isEmpty
-                ? "Key active (Meta Model API keys have no quota endpoint)"
-                : "Key active · \(models.count) models (Meta Model API keys have no quota endpoint)"
-            return UsageSnapshot(accountID: accountID, creditsSummary: summary, status: .ok)
+            return Self.parseMetaMuseCodeResponse(accountID: accountID, data: data)
+                ?? UsageSnapshot(accountID: accountID, creditsSummary: "Muse Code sent no subscription allowance", status: .unverified)
         } catch {
             return UsageSnapshot(accountID: accountID, status: .error, errorMessage: error.localizedDescription)
         }
     }
 
     public static func parseMetaMuseCodeResponse(accountID: UUID, data: Data) -> UsageSnapshot? {
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        let subsUsage = json["subs_usage"] as? [String: Any]
-        var windows: [QuotaWindow] = []
-
-        if let windowsArr = subsUsage?["windows"] as? [[String: Any]] {
-            for (idx, item) in windowsArr.enumerated() {
-                let label = (item["label"] as? String) ?? (item["window_name"] as? String) ?? "Window \(idx + 1)"
-                let pct = (item["usage_percent"] as? Double)
-                    ?? (item["percent_used"] as? Double)
-                    ?? (item["percent"] as? Double)
-                    ?? 0
-                let normalized = pct <= 1.0 && pct > 0 ? pct * 100.0 : pct
-                let resetStr = (item["resets_at"] as? String) ?? (item["reset_at"] as? String)
-                windows.append(
-                    QuotaWindow(
-                        id: "muse-\(idx)",
-                        label: label,
-                        usedPercent: normalized,
-                        resetsAt: parseISO8601(resetStr),
-                        isRateLimited: normalized >= 100,
-                        countsForAutoSwap: true
-                    )
-                )
-            }
+        struct Period: Decodable {
+            let used_percent: Double?
+            let resets_at: TimeInterval?
+        }
+        struct Subscription: Decodable {
+            let window: Period?
+            let weekly: Period?
+        }
+        struct DeviceResponse: Decodable {
+            let subs_tier_name: String?
+            let subs_usage: Subscription?
         }
 
-        if windows.isEmpty {
-            // Muse Code window is idle (0% used) when authenticated via Muse Code OAuth
-            windows.append(
-                QuotaWindow(
-                    id: "muse-5h",
-                    label: "5 Hour (Muse Code)",
-                    usedPercent: 0,
-                    detailText: "Idle",
-                    isRateLimited: false,
-                    countsForAutoSwap: true
-                )
+        guard let payload = try? JSONDecoder().decode(DeviceResponse.self, from: data),
+              let usage = payload.subs_usage else { return nil }
+
+        let windows: [QuotaWindow] = [
+            ("muse-5h", "5 Hour", usage.window),
+            ("muse-weekly", "Weekly", usage.weekly),
+        ].compactMap { id, label, period in
+            guard let used = period?.used_percent, (0...100).contains(used) else { return nil }
+            return QuotaWindow(
+                id: id,
+                label: label,
+                usedPercent: used,
+                resetsAt: period?.resets_at.map(Date.init(timeIntervalSince1970:)),
+                isRateLimited: used >= 100,
+                countsForAutoSwap: false
             )
         }
+        guard !windows.isEmpty else { return nil }
+        let status: AccountHealth = windows.contains(where: \.isRateLimited) ? .rateLimited : .ok
+        return UsageSnapshot(accountID: accountID, windows: windows, creditsSummary: payload.subs_tier_name, status: status)
+    }
 
-        let plan = (json["plan_name"] as? String) ?? (subsUsage?["plan_name"] as? String)
+    // MARK: - TinyFish and Keenable
+
+    private func fetchWallet(accountID: UUID, provider: ProviderKind, apiKey: String) async -> UsageSnapshot {
+        let endpoint = provider == .tinyFish ? "https://agent.tinyfish.ai/v1/wallet" : "https://api.keenable.ai/v1/billing"
+        var request = URLRequest(url: URL(string: endpoint)!)
+        request.timeoutInterval = 12
+        request.setValue(apiKey, forHTTPHeaderField: "X-API-Key")
+
+        do {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                return UsageSnapshot(accountID: accountID, status: .error, errorMessage: "No HTTP response")
+            }
+            if provider == .tinyFish, http.statusCode == 404 {
+                return UsageSnapshot(accountID: accountID, creditsSummary: "Wallet unavailable · Check the TinyFish dashboard", status: .unverified)
+            }
+            guard http.statusCode == 200 else {
+                return UsageSnapshot(accountID: accountID, status: .error, errorMessage: "Balance check failed (HTTP \(http.statusCode))")
+            }
+            return Self.parseWalletResponse(accountID: accountID, provider: provider, data: data)
+        } catch {
+            return UsageSnapshot(accountID: accountID, status: .error, errorMessage: error.localizedDescription)
+        }
+    }
+
+    static func parseWalletResponse(accountID: UUID, provider: ProviderKind, data: Data) -> UsageSnapshot {
+        struct TinyFishWallet: Decodable {
+            let available_balance: String
+            let currency: String
+        }
+        struct KeenableBilling: Decodable {
+            struct Account: Decodable {
+                struct Balance: Decodable {
+                    struct Available: Decodable {
+                        let amount_decimal: String
+                        let currency: String
+                    }
+                    let available: Available
+                }
+                let balance: Balance
+            }
+            let account: Account?
+        }
+
+        let decoder = JSONDecoder()
+        let amountText: String?
+        let currency: String?
+        if provider == .tinyFish {
+            let wallet = try? decoder.decode(TinyFishWallet.self, from: data)
+            amountText = wallet?.available_balance
+            currency = wallet?.currency
+        } else {
+            let available = (try? decoder.decode(KeenableBilling.self, from: data))?.account?.balance.available
+            amountText = available?.amount_decimal
+            currency = available?.currency
+        }
+        guard let currency, !currency.isEmpty,
+              let amountText, let amount = Double(amountText), amount.isFinite
+        else {
+            return UsageSnapshot(accountID: accountID, creditsSummary: "Account balance unavailable", status: .unverified)
+        }
+
+        // Prepaid balance has no fixed capacity to use as the denominator of a bar.
+        let balance = amount.formatted(.currency(code: currency).precision(.fractionLength(2...6)))
         return UsageSnapshot(
             accountID: accountID,
-            windows: windows,
-            creditsSummary: plan,
-            status: windows.contains(where: \.isRateLimited) ? .rateLimited : .ok
+            creditsSummary: "\(balance) balance",
+            status: amount <= 0 ? .warning : .ok
         )
     }
 

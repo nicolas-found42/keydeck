@@ -1,8 +1,91 @@
 import Foundation
-import KeyDeckCore
+@testable import KeyDeckCore
 import Testing
 
 struct KeyDeckCoreTests {
+    @Test func `Groq uses the documented windows and preserves provider reset durations`() throws {
+        let response = try #require(HTTPURLResponse(
+            url: URL(string: "https://api.groq.com/openai/v1/chat/completions")!,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: [
+                "x-ratelimit-limit-requests": "1000",
+                "x-ratelimit-remaining-requests": "750",
+                "x-ratelimit-reset-requests": "1m26.4s",
+                "x-ratelimit-limit-tokens": "8000",
+                "x-ratelimit-remaining-tokens": "4000",
+                "x-ratelimit-reset-tokens": "547ms",
+            ]
+        ))
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let sample = UsageFetcher.parseGroqResponse(accountID: UUID(), response: response, model: "fixture", now: now)
+        #expect(sample.windows.map(\.label) == ["Requests / day", "Tokens / minute"])
+        #expect(sample.windows.map(\.usedPercent) == [25, 50])
+        #expect(sample.windows.map(\.resetsAt) == [now.addingTimeInterval(86.4), now.addingTimeInterval(0.547)])
+        #expect(sample.windows.allSatisfy { !$0.countsForAutoSwap })
+    }
+
+    @Test func `Groq marks a headerless throttle without inventing a window`() throws {
+        let response = try #require(HTTPURLResponse(
+            url: URL(string: "https://api.groq.com/openai/v1/chat/completions")!,
+            statusCode: 429,
+            httpVersion: nil,
+            headerFields: ["retry-after": "2"]
+        ))
+        let sample = UsageFetcher.parseGroqResponse(accountID: UUID(), response: response, model: "fixture")
+        #expect(sample.status == .rateLimited)
+        #expect(sample.windows.isEmpty)
+    }
+
+    @Test func `service wallets distinguish negative, available, and missing balances`() {
+        let tinyFish = Data(#"{"available_balance":"-1.25","currency":"USD"}"#.utf8)
+        let keenable = Data(#"{"account":{"balance":{"available":{"amount_decimal":"0.004","currency":"USD"}}}}"#.utf8)
+        let keyless = Data(#"{"account":null,"prices":[]}"#.utf8)
+        let overdrawn = UsageFetcher.parseWalletResponse(accountID: UUID(), provider: .tinyFish, data: tinyFish)
+        let available = UsageFetcher.parseWalletResponse(accountID: UUID(), provider: .keenable, data: keenable)
+        let missing = UsageFetcher.parseWalletResponse(accountID: UUID(), provider: .keenable, data: keyless)
+        #expect(overdrawn.status == .warning)
+        #expect(available.status == .ok)
+        #expect(missing.status == .unverified)
+        #expect([overdrawn, available, missing].allSatisfy { $0.windows.isEmpty })
+    }
+
+    @Test func `Meta device allowance preserves reported percentages and omits absent windows`() throws {
+        let accountID = UUID()
+        let payload = Data(#"{"subs_tier_name":"Coding Plan","subs_usage":{"window":{"used_percent":1,"resets_at":1800000000},"weekly":null}}"#.utf8)
+        let active = try #require(UsageFetcher.parseMetaMuseCodeResponse(accountID: accountID, data: payload))
+        #expect(active.windows.map(\.label) == ["5 Hour"])
+        #expect(active.windows.map(\.usedPercent) == [1])
+        #expect(active.windows.first?.resetsAt == Date(timeIntervalSince1970: 1_800_000_000))
+        let idle = Data(#"{"subs_tier_name":"Coding Plan","subs_usage":null}"#.utf8)
+        #expect(UsageFetcher.parseMetaMuseCodeResponse(accountID: accountID, data: idle) == nil)
+    }
+
+    @Test func `Meta device credentials stay out of environment exports`() {
+        let modelKey = AccountEntry(label: "Model API", keyHint: "masked")
+        let deviceToken = AccountEntry(label: "Device session", keyHint: "masked")
+        let secrets = [modelKey.id: "LLM_fixture", deviceToken.id: "dca:fixture"]
+        var provider = ProviderConfig(kind: .metaMuse, exportNumberedSiblings: true, accounts: [modelKey, deviceToken])
+        let engine = EnvSyncEngine()
+        let exports = engine.buildExports(providers: [provider], secrets: secrets)
+        #expect(exports.map(\.0) == ["META_MUSE_API_KEY", "META_API_KEY"])
+        #expect(exports.map(\.1) == ["LLM_fixture", "LLM_fixture"])
+        provider.activeAccountID = deviceToken.id
+        #expect(engine.buildExports(providers: [provider], secrets: secrets).isEmpty)
+    }
+
+    @Test func `a Meta usage account does not take the active key slot`() throws {
+        let usage = AccountEntry(label: "Muse Code subscription", keyHint: "device session", usageOnly: true)
+        let key = AccountEntry(label: "Model API", keyHint: "masked")
+        let provider = ProviderConfig(kind: .metaMuse, accounts: [usage, key], activeAccountID: usage.id)
+        #expect(provider.activeAccount?.id == key.id)
+
+        let usageOnly = ProviderConfig(kind: .metaMuse, accounts: [usage])
+        #expect(usageOnly.activeAccount == nil)
+        let oldAccount = Data(#"{"id":"00000000-0000-0000-0000-000000000001","label":"Legacy","keyHint":"masked","enabled":true,"createdAt":0}"#.utf8)
+        #expect(try JSONDecoder().decode(AccountEntry.self, from: oldAccount).isUsageOnly == false)
+    }
+
     @Test func `does not swap below 99 percent to preserve prompt caching`() {
         let acct1 = AccountEntry(label: "Go 1", keyHint: "oc_sk_…1111")
         let acct2 = AccountEntry(label: "Go 2", keyHint: "oc_sk_…2222")

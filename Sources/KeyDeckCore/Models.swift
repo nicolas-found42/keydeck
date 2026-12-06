@@ -10,6 +10,8 @@ public enum ProviderKind: String, Codable, CaseIterable, Sendable, Identifiable 
     case ollamaCloud = "ollama-cloud"
     case groq = "groq"
     case metaMuse = "meta-muse"
+    case tinyFish = "tinyfish"
+    case keenable = "keenable"
     case custom = "custom"
 
     public var id: String { rawValue }
@@ -24,7 +26,9 @@ public enum ProviderKind: String, Codable, CaseIterable, Sendable, Identifiable 
         case .firecrawl: "Firecrawl"
         case .ollamaCloud: "Ollama Cloud"
         case .groq: "Groq"
-        case .metaMuse: "Meta Muse"
+        case .metaMuse: "Meta Coding Plan"
+        case .tinyFish: "TinyFish"
+        case .keenable: "Keenable"
         case .custom: "Custom Provider"
         }
     }
@@ -40,6 +44,8 @@ public enum ProviderKind: String, Codable, CaseIterable, Sendable, Identifiable 
         case .ollamaCloud: "OLLAMA_CLOUD_API_KEY"
         case .groq: "GROQ_API_KEY"
         case .metaMuse: "META_MUSE_API_KEY"
+        case .tinyFish: "TINYFISH_API_KEY"
+        case .keenable: "KEENABLE_API_KEY"
         case .custom: ""
         }
     }
@@ -55,15 +61,15 @@ public enum ProviderKind: String, Codable, CaseIterable, Sendable, Identifiable 
 
     public var supportsLiveQuota: Bool {
         switch self {
-        case .opencodeGo, .openRouter, .zai, .mistral, .minimax, .firecrawl, .ollamaCloud: true
-        case .groq, .metaMuse, .custom: false
+        case .custom: false
+        default: true
         }
     }
 
     public var supportsAutoSwap: Bool {
         switch self {
         case .opencodeGo, .zai, .mistral, .minimax, .firecrawl, .ollamaCloud: true
-        case .openRouter, .groq, .metaMuse, .custom: false
+        case .openRouter, .groq, .metaMuse, .tinyFish, .keenable, .custom: false
         }
     }
 
@@ -78,6 +84,8 @@ public enum ProviderKind: String, Codable, CaseIterable, Sendable, Identifiable 
         case .ollamaCloud: "cloud.fill"
         case .groq: "cpu.fill"
         case .metaMuse: "infinity"
+        case .tinyFish: "fish.fill"
+        case .keenable: "magnifyingglass"
         case .custom: "key.fill"
         }
     }
@@ -89,19 +97,24 @@ public struct AccountEntry: Codable, Identifiable, Hashable, Sendable {
     public var keyHint: String
     public var enabled: Bool
     public var createdAt: Date
+    public var usageOnly: Bool?
+
+    public var isUsageOnly: Bool { usageOnly == true }
 
     public init(
         id: UUID = UUID(),
         label: String,
         keyHint: String,
         enabled: Bool = true,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        usageOnly: Bool? = nil
     ) {
         self.id = id
         self.label = label
         self.keyHint = keyHint
         self.enabled = enabled
         self.createdAt = createdAt
+        self.usageOnly = usageOnly
     }
 
     public static func makeHint(from rawKey: String) -> String {
@@ -148,14 +161,15 @@ public struct ProviderConfig: Codable, Identifiable, Hashable, Sendable {
         self.autoSwapEnabled = autoSwapEnabled ?? (kind == .opencodeGo)
         self.autoSwapThresholdPercent = autoSwapThresholdPercent
         self.accounts = accounts
-        self.activeAccountID = activeAccountID ?? accounts.first?.id
+        self.activeAccountID = activeAccountID ?? accounts.first(where: { !$0.isUsageOnly })?.id
     }
 
     public var activeAccount: AccountEntry? {
-        if let activeAccountID, let match = accounts.first(where: { $0.id == activeAccountID }) {
+        if let activeAccountID,
+           let match = accounts.first(where: { $0.id == activeAccountID && !$0.isUsageOnly }) {
             return match
         }
-        return accounts.first(where: { $0.enabled }) ?? accounts.first
+        return accounts.first { $0.enabled && !$0.isUsageOnly } ?? accounts.first { !$0.isUsageOnly }
     }
 
     public static func defaultProviders() -> [ProviderConfig] {
