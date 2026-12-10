@@ -156,7 +156,7 @@ struct ManagerWindowView: View {
                 Section("Providers") {
                     ForEach(store.manifest.providers) { provider in
                         HStack(spacing: 8) {
-                            ProviderLogoView(kind: provider.kind, size: 18)
+                            ProviderLogoView(provider: provider, size: 18)
                             VStack(alignment: .leading, spacing: 1) {
                                 Text(provider.name)
                                     .font(.body)
@@ -208,7 +208,7 @@ struct ManagerWindowView: View {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 10) {
-                            ProviderLogoView(kind: provider.kind, size: 28)
+                            ProviderLogoView(provider: provider, size: 28)
                             Text(provider.name)
                                 .font(.title2.weight(.semibold))
                         }

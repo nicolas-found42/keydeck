@@ -129,7 +129,7 @@ private struct ProviderPopoverCard: View {
         let theme = ProviderTheme.forKind(provider.kind)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                ProviderLogoView(kind: provider.kind, size: 18)
+                ProviderLogoView(provider: provider, size: 18)
                 Text(provider.name)
                     .font(.subheadline.weight(.semibold))
                 Spacer()

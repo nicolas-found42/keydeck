@@ -97,24 +97,24 @@ struct ProviderTheme {
 }
 
 struct ProviderLogoView: View {
-    let kind: ProviderKind
+    let provider: ProviderConfig
     var size: CGFloat = 18
 
-    private var theme: ProviderTheme { ProviderTheme.forKind(kind) }
+    private var theme: ProviderTheme { ProviderTheme.forKind(provider.kind) }
 
     var body: some View {
         let radius = size * 0.26
         ZStack {
             RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .fill(theme.badgeFill.opacity(0.95))
-            if let nsImage = Self.loadLogo(for: kind) {
+            if let nsImage = logoImage {
                 Image(nsImage: nsImage)
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
                     .padding(size * 0.12)
             } else {
-                Image(systemName: kind.symbolName)
+                Image(systemName: provider.kind.symbolName)
                     .font(.system(size: size * 0.56, weight: .semibold))
                     .foregroundStyle(theme.primary)
             }
@@ -127,13 +127,18 @@ struct ProviderLogoView: View {
         .shadow(color: theme.primary.opacity(0.18), radius: 2, y: 1)
     }
 
-    private static func loadLogo(for kind: ProviderKind) -> NSImage? {
-        guard kind != .custom else { return nil }
-        if let url = Bundle.main.url(forResource: kind.rawValue, withExtension: "png", subdirectory: "Logos"),
-           let img = NSImage(contentsOf: url) {
-            return img
+    private var logoImage: NSImage? {
+        let resourceName: String
+        if provider.kind == .custom {
+            guard provider.primaryEnvVar == "HF_TOKEN" else { return nil }
+            resourceName = "hugging-face"
+        } else {
+            resourceName = provider.kind.rawValue
         }
-        return nil
+        guard let url = Bundle.main.url(forResource: resourceName, withExtension: "png", subdirectory: "Logos") else {
+            return nil
+        }
+        return NSImage(contentsOf: url)
     }
 }
 
