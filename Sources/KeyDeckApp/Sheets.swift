@@ -103,7 +103,7 @@ struct ImportKeysSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Import Keys")
                 .font(.title3.weight(.semibold))
-            Text("Select keys to save in Keychain and share with shells and apps. Sync removes matching overrides from Hermes after saving a backup.")
+            Text("Select keys to save in Keychain and share with shells and apps. Sync backs up affected files before updating shell and app overrides.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -111,7 +111,7 @@ struct ImportKeysSheet: View {
                 ContentUnavailableView(
                     "No Importable Keys Found",
                     systemImage: "doc.text.magnifyingglass",
-                    description: Text("No literal credentials were found in Zsh or Hermes.")
+                    description: Text("No literal credentials were found in shell or app configuration.")
                 )
                 .frame(height: 200)
             } else {

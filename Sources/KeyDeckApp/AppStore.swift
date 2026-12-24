@@ -109,12 +109,8 @@ final class AppStore {
                 let interval = max(30, self.manifest.refreshIntervalSeconds)
                 try? await Task.sleep(for: .seconds(interval))
                 guard !Task.isCancelled else { break }
-                if self.manifest.autoSyncEnv, let last = self.lastSyncResult {
-                    let warnings = self.syncEngine.detectShadowingWarnings(
-                        managedEnvVars: Set(last.exportedVariables), providers: self.manifest.providers
-                    )
-                    if !warnings.isEmpty { self.syncNow() }
-                }
+                // Repair changes to launchctl and the generated file as well as app overrides.
+                if self.manifest.autoSyncEnv && self.hasAnyAccount { self.syncNow() }
                 await self.refreshAllUsage(includeInactiveGroq: false)
             }
         }

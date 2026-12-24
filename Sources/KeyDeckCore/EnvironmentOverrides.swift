@@ -1,8 +1,6 @@
 import Foundation
 
 extension EnvSyncEngine {
-    var shellFiles: [String] { [".zshenv", ".zprofile", ".zshrc", ".zlogin"] }
-
     var hermesFiles: [String] {
         let profiles = homeDirectory.appendingPathComponent(".hermes/profiles")
         let children = (try? FileManager.default.contentsOfDirectory(atPath: profiles.path)) ?? []
@@ -41,25 +39,44 @@ extension EnvSyncEngine {
         guard !names.isEmpty else { return [] }
         var warnings: [ShadowingWarning] = []
         let opencode = ".config/opencode/opencode.json"
-        for path in hermesFiles + shellFiles + [opencode] {
+        let fish = ".config/fish/config.fish"
+        let usesFish = FileManager.default.fileExists(atPath: homeDirectory.appendingPathComponent(".config/fish").path)
+        for path in applicationFiles + shellFiles + (usesFish ? [fish] : []) {
             let url = homeDirectory.appendingPathComponent(path)
-            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            let exists = FileManager.default.fileExists(atPath: url.path)
+            let needsHook = [fish, ".bashrc", ".profile", ".bash_profile", ".bash_login"].contains(path)
+            guard exists || path == fish || path == ".bashrc" || path == ".profile" else { continue }
             var conflicts = Set<String>()
+            let original: String
             do {
-                let original = try String(contentsOf: url, encoding: .utf8)
+                original = exists ? try configurationText(path) : ""
+            } catch {
+                // Discovery is speculative. A protected file provides no evidence of an override.
+                let optional = !shellFiles.contains(path) && path != fish && path != opencode && !hermesFiles.contains(path)
+                warnings.append(ShadowingWarning(sourcePath: url.path, variableName: "configuration",
+                    description: "Could not read ~/\(path).", inspectionSkipped: optional))
+                continue
+            }
+            do {
+                if !needsHook && path != opencode && !names.contains(where: { original.contains($0) }) { continue }
                 var updated = original
                 if path == opencode {
                     updated = try openCodeOverrides(original, providers: providers, names: names, conflicts: &conflicts)
-                } else if shellFiles.contains(path) {
+                } else if path.hasSuffix(".json") {
+                    updated = try applicationOverrides(original, path: path, names: names, conflicts: &conflicts)
+                } else if shellFiles.contains(path) || path == fish {
                     // Leave shell code intact. Only re-source after a later assignment.
-                    let tail = original.components(separatedBy: Self.sourceBlock).last ?? original
+                    let block = path == fish ? Self.fishBlock : (needsHook ? Self.posixBlock : Self.sourceBlock)
+                    let tail = original.components(separatedBy: block).last ?? original
+                    if needsHook && (!original.contains(block) || !tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) { conflicts.insert("shell exports") }
                     let regex = try NSRegularExpression(pattern: #"(?m)^[ \t]*(?:(?:export|typeset|unset)[ \t]+(?:-[a-zA-Z]+[ \t]+)*)?([A-Za-z_][A-Za-z_0-9]*)(?:=|[ \t]*$)"#)
                     for match in regex.matches(in: tail, range: NSRange(tail.startIndex..., in: tail)) {
                         let name = (tail as NSString).substring(with: match.range(at: 1))
                         if names.contains(name) { conflicts.insert(name) }
                     }
                     if !conflicts.isEmpty {
-                        updated += "\n" + Self.sourceBlock + "\n"
+                        if needsHook { updated = original.replacingOccurrences(of: block + "\n", with: "") }
+                        updated += "\n" + block + "\n"
                     }
                 } else {
                     let records = try Assignment.parse(original, strict: true)
@@ -72,11 +89,22 @@ extension EnvSyncEngine {
                 }
                 guard !conflicts.isEmpty else { continue }
                 if apply {
-                    try replaceOverride(url, original: original, updated: updated)
+                    if exists {
+                        try replaceOverride(url, original: original, updated: updated)
+                    } else {
+                        guard path != fish || url.deletingLastPathComponent().resolvingSymlinksInPath().path ==
+                                homeDirectory.resolvingSymlinksInPath().appendingPathComponent(".config/fish").path
+                        else { throw CocoaError(.fileWriteUnknown) }
+                        try Self.writePrivate(updated, to: url)
+                    }
                     continue
                 }
             } catch {
-                if conflicts.isEmpty { conflicts.insert("configuration") }
+                if conflicts.isEmpty {
+                    warnings.append(ShadowingWarning(sourcePath: url.path, variableName: "configuration",
+                        description: "Could not parse ~/\(path) safely. The file was left unchanged."))
+                    continue
+                }
             }
             for key in conflicts.sorted() {
                 warnings.append(ShadowingWarning(sourcePath: url.path, variableName: key,
@@ -108,7 +136,8 @@ extension EnvSyncEngine {
             }
             root[section] = entries
         }
-        if var servers = root["mcp"] as? [String: Any] {
+        if var mcp = root["mcp"] as? [String: Any] {
+            var servers = mcp["servers"] as? [String: Any] ?? mcp
             for (id, entry) in servers {
                 guard var server = entry as? [String: Any],
                       var environment = server["environment"] as? [String: Any] else { continue }
@@ -121,7 +150,12 @@ extension EnvSyncEngine {
                 server["environment"] = environment
                 servers[id] = server
             }
-            root["mcp"] = servers
+            if mcp["servers"] is [String: Any] {
+                mcp["servers"] = servers
+                root["mcp"] = mcp
+            } else {
+                root["mcp"] = servers
+            }
         }
         guard !conflicts.isEmpty else { return text }
         let data = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])

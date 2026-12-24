@@ -301,7 +301,10 @@ public struct ShadowingWarning: Identifiable, Hashable, Sendable {
     public var variableName: String
     public var description: String
 
-    public init(sourcePath: String, variableName: String, description: String) {
+    public var inspectionSkipped: Bool
+
+    public init(sourcePath: String, variableName: String, description: String, inspectionSkipped: Bool = false) {
+        self.inspectionSkipped = inspectionSkipped
         self.sourcePath = sourcePath
         self.variableName = variableName
         self.description = description

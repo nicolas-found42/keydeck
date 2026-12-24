@@ -72,17 +72,29 @@ For available Meta models, run `omp models meta`. See [OMP’s credential docume
 
 Check the [active account](#providers-and-active-keys) and the provider’s [exported variable names](#provider-usage-and-default-variables). Add any alternate names your tool uses as secondary variables. Click **Sync Env**, then start a fresh shell or relaunch the app that starts the tool. Existing processes keep their old environment.
 
-Each sync checks the names KeyDeck actually exports, including custom names, aliases and numbered keys. Auto-sync also checks for returning overrides on the background refresh interval.
+Each sync checks all active exports, including custom names, aliases and numbered keys. Auto-sync reapplies them at launch, on key changes and on the background refresh interval. This repairs changes to the generated file and the macOS login environment even when no app configuration changed.
 
-- In `~/.hermes/.env` and `~/.hermes/profiles/*/.env`, KeyDeck removes assignments for these names so Hermes inherits the active keys.
-- In `~/.zshenv`, `~/.zprofile`, `~/.zshrc` and `~/.zlogin`, KeyDeck sources its exports again after direct overrides. It leaves existing shell commands intact.
-- In `~/.config/opencode/opencode.json`, matching MCP environment variables and provider API keys use `{env:NAME}` references. KeyDeck uses the configured built-in provider ID or a single matching declared environment variable. It leaves ambiguous providers alone.
+- **Shells** — Zsh reads the managed block in `~/.zshenv`. Direct overrides in Zsh startup files cause KeyDeck to source the exports again. Bash and login `sh` read a POSIX block in `~/.profile`, `~/.bashrc` and any existing `~/.bash_profile` or `~/.bash_login`. An existing `~/.config/fish/` receives a Fish startup block.
+- **Apps** — KeyDeck checks conventional `.env`, `.env.local`, `mcp.json`, `settings.json` and `config.json` locations in home dot-directories, `~/.config/<app>/` and `~/Library/Application Support/<app>/`. It includes Hermes profiles and common `agent` and `User` subfolders. Matching dotenv assignments and generic JSON environment overrides are removed so the parent environment can supply the key. Supported MCP configurations use environment references. OpenCode also supports a built-in provider ID or a single matching declared variable.
+- **Additional paths** — To include a project or nonstandard location, put one home-relative path per line in `~/.config/keydeck/sources`, for example `Projects/demo/.env.local` or `Tools/example/settings.json`. Sync can edit these files. Only add files you want managed, and keep secrets out of source control. KeyDeck does not recursively search projects.
+- **Scripts and isolated tasks** — Run `~/.config/keydeck/run command arg1 arg2` to load the current exports immediately before a command, even from a parent with stale keys. This launcher replaces itself with the command. Traffic goes directly to the provider.
 
-Before changing an existing configuration file, KeyDeck saves an owner-only copy in `~/.config/keydeck/backups/`. These files contain secrets. To undo a change, turn off auto-sync and restore the relevant copy. Review any later edits first. If a file cannot be updated safely, check the warning in the manager. Project files, other credential stores, explicit command arguments and dynamic shell code can still override inherited values.
+A running app keeps its existing environment. Relaunch it after switching keys. Explicit flags, dynamic scripts, private sign-ins, sandboxes and tools that discard inherited variables can still select other credentials. KeyDeck cannot force an app to use an environment variable it ignores.
+
+Before changing an existing configuration file, KeyDeck saves an owner-only copy in `~/.config/keydeck/backups/`. These files contain secrets. To undo a change, turn off auto-sync and restore the relevant copy. Review later edits first. If macOS prevents inspection of an optional app setting, expand **Skipped app configuration files** to see its path. This does not establish a key conflict. The manager separately flags failed sync operations or configurations it could not parse safely.
+
+![Universal Env Sync with one skipped app file](docs/screenshots/sync.png)
+
+<details>
+<summary>Earlier sync panel with the same unreadable sample file</summary>
+
+![Original sync panel without inspection status](docs/screenshots/sync-before.png)
+
+</details>
 
 ### Find keys for other providers
 
-**Import Keys** lists literal keys, tokens, passwords and secrets from the Zsh and Hermes files above, including numbered names. It also offers distinct credentials from Hermes backups for managed names. Choose which entries to share with shells and GUI apps. You can add any other variable name with **Add Provider**.
+**Import Keys** lists literal keys, tokens, passwords and secrets from shell, dotenv and JSON environment settings, including numbered names. It also offers distinct credentials from configuration backups for managed names. Choose which entries to share with shells and GUI apps. You can add any other variable name with **Add Provider**.
 
 ![Import Keys showing an existing Zsh key and two additional Hermes credentials with their sources](docs/screenshots/import-keys.png)
 

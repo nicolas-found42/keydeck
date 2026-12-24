@@ -143,7 +143,8 @@ public struct EnvSyncEngine: Sendable {
         }
         try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: envFileURL.path)
 
-        let patched = try ensureZshenvSourcesKeyDeck()
+        // A read-only shell file must not block GUI apps or other shells.
+        let patched = try? ensureZshenvSourcesKeyDeck()
 
         var launchctlCount = 0
         if updateLaunchctl {
@@ -157,10 +158,20 @@ public struct EnvSyncEngine: Sendable {
         var result = EnvSyncResult(
             exportedVariables: exports.map(\.0),
             envFilePath: envFileURL.path,
-            zshenvPatched: patched,
+            zshenvPatched: patched ?? false,
             launchctlUpdatedCount: launchctlCount
         )
         result.shadowingWarnings = reconcileOverrides(names: Set(result.exportedVariables), providers: providers, apply: true)
+        if patched == nil && !result.shadowingWarnings.contains(where: { $0.sourcePath == zshenvURL.path }) {
+            result.shadowingWarnings.append(ShadowingWarning(sourcePath: zshenvURL.path, variableName: "shell exports",
+                description: "Could not add KeyDeck exports to ~/.zshenv."))
+        }
+        do {
+            try installLauncher()
+        } catch {
+            result.shadowingWarnings.append(ShadowingWarning(sourcePath: configDirectory.path, variableName: "run",
+                description: "Could not install the KeyDeck launcher in ~/.config/keydeck."))
+        }
         return result
     }
 
@@ -174,7 +185,7 @@ public struct EnvSyncEngine: Sendable {
         let fm = FileManager.default
         let existing: String
         if fm.fileExists(atPath: zshenvURL.path) {
-            existing = try String(contentsOf: zshenvURL, encoding: .utf8)
+            existing = try configurationText(".zshenv")
         } else {
             existing = ""
         }
@@ -197,7 +208,7 @@ public struct EnvSyncEngine: Sendable {
     public func matchingAliases(providers: [ProviderConfig], secrets: [UUID: String]) -> [ProviderConfig] {
         var updated = providers
         var claimed = Set(providers.flatMap { [$0.primaryEnvVar] + $0.secondaryEnvVars })
-        let candidates = discoverKeys(paths: hermesFiles)
+        let candidates = discoverKeys(paths: applicationFiles)
         for (index, provider) in providers.enumerated() {
             guard provider.primaryEnvVar == provider.kind.defaultPrimaryEnvVar,
                   let active = provider.activeAccount, active.enabled, let key = secrets[active.id] else { continue }
@@ -215,27 +226,39 @@ public struct EnvSyncEngine: Sendable {
     }
 
     public func discoverKeys(recovering names: Set<String> = [], excluding known: Set<String> = []) -> [DiscoveredEnvKey] {
-        var keys = discoverKeys(paths: shellFiles + hermesFiles)
+        var keys = discoverKeys(paths: shellFiles + applicationFiles)
         guard !names.isEmpty else { return keys }
         let directory = configDirectory.appendingPathComponent("backups")
         let files = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-        let paths = files.filter { $0.contains("-.env-") }.sorted().map { ".config/keydeck/backups/\($0)" }
-        for var entry in discoverKeys(paths: paths) where names.contains(entry.envVar) && !known.contains(entry.value) {
+        let paths = files.filter { $0.contains(".env-") || $0.contains(".env.") || $0.contains(".json-") }.sorted().map { ".config/keydeck/backups/\($0)" }
+        for var entry in discoverKeys(paths: paths, including: names) where names.contains(entry.envVar) && !known.contains(entry.value) {
             guard !keys.contains(where: { $0.envVar == entry.envVar && $0.value == entry.value }) else { continue }
-            entry.source = "Hermes backup"
+            entry.source = "KeyDeck backup"
             keys.append(entry)
         }
         return keys
     }
 
-    private func discoverKeys(paths: [String]) -> [DiscoveredEnvKey] {
+    private func discoverKeys(paths: [String], including managed: Set<String> = []) -> [DiscoveredEnvKey] {
         var found: [DiscoveredEnvKey] = []
         for path in paths {
-            guard let content = try? String(contentsOf: homeDirectory.appendingPathComponent(path), encoding: .utf8),
-                  let records = try? Assignment.parse(content) else { continue }
+            guard let content = try? configurationText(path) else { continue }
+            var records: [Assignment] = []
+            if path.hasSuffix(".json") || path.contains(".json-") {
+                guard let root = try? JSONSerialization.jsonObject(with: Data(content.utf8)) else { continue }
+                _ = Self.mapEnvironment(root) { name, value in
+                    if name != value && !value.hasPrefix("{env:") {
+                        records.append(Assignment(name: name, rawValue: value, range: NSRange()))
+                    }
+                    return value
+                }
+            } else {
+                guard let assignments = try? Assignment.parse(content) else { continue }
+                records = assignments
+            }
             for record in records {
                 let name = record.name
-                guard name.range(of: #"_(?:KEY|TOKEN|SECRET|PASSWORD)(?:_[0-9]+)?$"#, options: .regularExpression) != nil else { continue }
+                guard Self.isValidEnvVarName(name), managed.contains(name) || name.range(of: #"_(?:KEY|TOKEN|SECRET|PASSWORD)(?:_[0-9]+)?$"#, options: .regularExpression) != nil else { continue }
                 let raw = record.rawValue.replacingOccurrences(of: #"\s+#.*$"#, with: "", options: .regularExpression)
                     .trimmingCharacters(in: .whitespaces)
                 let value: String
@@ -306,7 +329,7 @@ public struct EnvSyncEngine: Sendable {
     }
 
     public static func isValidEnvVarName(_ name: String) -> Bool {
-        guard let first = name.first, first.isLetter || first == "_" else { return false }
+        guard name.utf8.allSatisfy({ $0 < 128 }), let first = name.first, first.isLetter || first == "_" else { return false }
         return name.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
     }
 

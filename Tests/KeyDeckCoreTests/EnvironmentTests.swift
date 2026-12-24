@@ -102,7 +102,7 @@ struct EnvironmentTests {
         let target = try write(".hermes/external", "NOVA=local\n")
         try FileManager.default.createSymbolicLink(at: home.appendingPathComponent(".hermes/.env"), withDestinationURL: target)
         let result = try engine.sync(providers: [custom], secrets: [active.id: "one"], updateLaunchctl: false)
-        #expect(result.shadowingWarnings.map(\.variableName) == ["NOVA"])
+        #expect(result.shadowingWarnings.map(\.variableName) == ["configuration"])
         #expect(try String(contentsOf: target, encoding: .utf8) == "NOVA=local\n")
     }
 
@@ -137,7 +137,7 @@ struct EnvironmentTests {
         try FileManager.default.removeItem(at: file)
         let recovered = engine.discoverKeys(recovering: ["ALT_TOKEN"], excluding: ["one"])
         #expect(recovered.map(\.value) == ["previous"])
-        #expect(recovered.first?.source == "Hermes backup")
+        #expect(recovered.first?.source == "KeyDeck backup")
     }
 
     @Test func malformedQuotedRecordsCannotEraseAnotherValue() throws {
@@ -147,5 +147,89 @@ struct EnvironmentTests {
         let result = try engine.sync(providers: [custom], secrets: [active.id: "one"], updateLaunchctl: false)
         #expect(!result.shadowingWarnings.isEmpty)
         #expect(try String(contentsOf: env, encoding: .utf8) == broken)
+    }
+
+    @Test func loginAndInteractiveShellsAndLauncherOverrideAStaleParent() throws {
+        defer { try? FileManager.default.removeItem(at: home) }
+        try write(".profile", "export NOVA=stale\n")
+        try write(".bash_profile", "export NOVA=stale\n")
+        try write(".bashrc", "export ALT_TOKEN=stale\n")
+        let fish = try write(".config/fish/config.fish", "set -gx NOVA stale\n")
+        let value = "a'b \"literal\" $HOME"
+        let result = try engine.sync(providers: [custom], secrets: [active.id: value], updateLaunchctl: false)
+        #expect(result.shadowingWarnings.isEmpty)
+        #expect(try String(contentsOf: fish, encoding: .utf8).hasSuffix(EnvSyncEngine.fishBlock + "\n"))
+        let launcher = engine.configDirectory.appendingPathComponent("run").path
+        let condition = #"test "$NOVA" = "$EXPECTED" && test "$ALT_TOKEN" = "$EXPECTED""#
+        var commands = [["/bin/bash", "-lc", condition], ["/bin/bash", "-ic", condition],
+                        ["/bin/sh", "-lc", condition], [launcher, "/bin/sh", "-c", condition]]
+        if let fishPath = ProcessInfo.processInfo.environment["KEYDECK_TEST_FISH"] {
+            commands.append([fishPath, "-c", condition])
+        }
+        for command in commands {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: command[0])
+            process.arguments = Array(command.dropFirst())
+            process.environment = ["HOME": home.path, "XDG_CONFIG_HOME": home.appendingPathComponent(".config").path,
+                                   "NOVA": "bad", "ALT_TOKEN": "bad", "EXPECTED": value,
+                                   "PATH": "/usr/bin:/bin", "SHELL_SESSIONS_DISABLE": "1"]
+            try process.run()
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0, "Failed \(command[0]) \(command[1])")
+        }
+        #expect(engine.detectShadowingWarnings(managedEnvVars: Set(result.exportedVariables)).isEmpty)
+    }
+
+    @Test func unlistedAppsAndSelectedProjectsFollowEveryExport() throws {
+        defer { try? FileManager.default.removeItem(at: home) }
+        let dotenv = try write(".config/future/.env", "NOVA=old\nALT_TOKEN_2=old\nUNOWNED_KEY=keep\n")
+        let file = try write("Library/Application Support/Future/settings.json",
+                             #"{"env":{"NOVA":null,"ALT_TOKEN":"old","EXTRA_KEY":"extra"},"other":{"ALT_TOKEN":"keep"}}"#)
+        let optedIn = try write("Projects/selected/.env.local", "NOVA=old\n")
+        let privateFile = try write("Projects/private/.env", "NOVA=keep\n")
+        try write(".config/keydeck/sources", "Projects/selected/.env.local\n../elsewhere/.env\n")
+        let names = engine.discoverKeys().map(\.envVar)
+        #expect(names.contains("EXTRA_KEY") && names.contains("UNOWNED_KEY"))
+        let result = try engine.sync(providers: [custom], secrets: [active.id: "active", reserve.id: "two"], updateLaunchctl: false)
+        #expect(result.shadowingWarnings.isEmpty)
+        #expect(try String(contentsOf: dotenv, encoding: .utf8) == "UNOWNED_KEY=keep\n")
+        #expect(try Data(contentsOf: optedIn).isEmpty)
+        #expect(try String(contentsOf: privateFile, encoding: .utf8) == "NOVA=keep\n")
+        let json = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: [String: String]])
+        #expect(json["env"] == ["EXTRA_KEY": "extra"])
+        #expect(json["other"] == ["ALT_TOKEN": "keep"])
+        #expect(engine.discoverKeys(recovering: ["ALT_TOKEN"]).contains { $0.value == "old" })
+    }
+
+    @Test func mcpBindingsAreDynamicAndDoNotReplaceExistingCommands() throws {
+        defer { try? FileManager.default.removeItem(at: home) }
+        let content = #"{"mcpServers":{"tool":{"env":{"NOVA":"old","OTHER":"keep"}}}}"#
+        let cursor = try write(".cursor/mcp.json", content)
+        let claude = try write(".claude.json", content)
+        let omp = try write(".omp/agent/mcp.json", #"{"env":{"NOVA":"!printenv $NOVA"}}"#)
+        let code = try write(".config/opencode/opencode.json", #"{"mcp":{"servers":{"tool":{"environment":{"NOVA":"old"}}}}}"#)
+        let result = try engine.sync(providers: [custom], secrets: [active.id: "sensitive"], updateLaunchctl: false)
+        #expect(result.shadowingWarnings.isEmpty)
+        for (url, expected) in [(cursor, "${env:NOVA}"), (claude, "${NOVA}"),
+                                (omp, "!printenv $NOVA"), (code, "{env:NOVA}")] {
+            let data = try String(contentsOf: url, encoding: .utf8)
+            #expect(data.contains(expected))
+            #expect(!data.contains("sensitive"))
+        }
+        #expect(engine.detectShadowingWarnings(managedEnvVars: Set(result.exportedVariables)).isEmpty)
+    }
+
+    @Test func unreadableOptionalSettingsDoNotImplyConflictingKeys() throws {
+        defer { try? FileManager.default.removeItem(at: home) }
+        let file = try write("Library/Application Support/Example/settings.json", "")
+        try Data([0xff, 0xff]).write(to: file)
+        let result = try engine.sync(providers: [custom], secrets: [active.id: "one"], updateLaunchctl: false)
+        #expect(result.shadowingWarnings.count == 1)
+        #expect(result.shadowingWarnings.first?.inspectionSkipped == true)
+        #expect(try Data(contentsOf: file) == Data([0xff, 0xff]))
+        try #"{"env":{"NOVA":"old"}"#.write(to: file, atomically: true, encoding: .utf8)
+        let warnings = engine.detectShadowingWarnings(managedEnvVars: ["NOVA"])
+        #expect(warnings.first?.inspectionSkipped == false)
+        #expect(warnings.first?.description.contains("parse") == true)
     }
 }
