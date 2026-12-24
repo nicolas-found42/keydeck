@@ -20,7 +20,7 @@ Reviewed December 24, 2026 against the linked primary sources and read-only API 
 Both beta reads are free with `X-API-Key` and cover the entire organization.
 
 - [GET https://api.keenable.ai/v1/billing](https://docs.keenable.ai/api-reference/billing) returns `account.as_of` and `account.balance.available.{amount_decimal,amount,currency}`. Prefer the decimal string. The estimate combines free allowance, prepaid funds and grants. It has no fixed maximum.
-- [GET https://api.keenable.ai/v1/usage](https://docs.keenable.ai/api-reference/usage) accepts inclusive UTC dates `from` and `to`. For a month-to-date **estimate**, sum `keys[].credits_total` as decimals from the first through today, including revoked keys and `key_id: null` (Console). Subtract from the [standard monthly allowance](https://docs.keenable.ai/credits) of 100,000 credits ($400) and floor at zero. Label the bar as estimated free credits only. Request counts, custom prices and prepaid balance can diverge. An exhausted free allowance can still leave spendable funds.
+- [GET https://api.keenable.ai/v1/usage](https://docs.keenable.ai/api-reference/usage) accepts inclusive UTC dates `from` and `to`. KeyDeck sums credits across all keys and Console usage for the UTC calendar month. [Billing periods](https://docs.keenable.ai/credits) can start on the organization’s activation day. The usage API does not separate free and prepaid spending, so subtracting calendar-month usage from 100,000 cannot establish remaining free credits. KeyDeck uses the reported spendable balance for purchasing estimates. The standard $400 allowance is a reference for the bar, which expands for larger balances.
 
 ## Hugging Face
 
@@ -45,6 +45,6 @@ The native menu cards below use synthetic responses. The baseline at 240960d iss
 
 ### Current menu cards
 
-![Observed wallet highs, a separate monthly estimate, Hub quotas and Groq model details](../screenshots/provider-usage.png)
+![Wallet balances, separate calendar-month usage, Hub quotas and Groq model details](../screenshots/provider-usage.png)
 
 The [quota tests](../../Tests/KeyDeckCoreTests/ProviderUsageTests.swift) cover read-only Groq refresh, response dates, permission failures, distinct quota windows, unit prices and shared allowances.

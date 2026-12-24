@@ -18,12 +18,16 @@ struct ProviderUsageView: View {
                     Text("Available").fontWeight(.medium)
                     Spacer()
                     Text(wallet.formatted(wallet.amount)).bold()
-                    if wallet.peak > 0 {
+                    if wallet.standardAllowance == wallet.scale {
+                        Text("· \(wallet.formatted(wallet.scale)) standard allowance").foregroundStyle(.secondary)
+                    } else if wallet.peak > 0 {
                         Text("of \(wallet.formatted(wallet.peak)) observed high").foregroundStyle(.secondary)
                     }
                 }
                 meter(wallet.fraction)
-                    .help("The scale follows the highest balance seen for this key on this Mac.")
+                    .help(wallet.standardAllowance == wallet.scale
+                          ? "Combined spendable balance compared with the standard monthly allowance. Includes any prepaid funds."
+                          : "The scale follows the highest balance seen for this key on this Mac.")
             }
             if let models = snapshot.groqModels, let first = models.first {
                 groq(models, selected: models.first { $0.id == store.groqSelection[snapshot.accountID] } ?? first)

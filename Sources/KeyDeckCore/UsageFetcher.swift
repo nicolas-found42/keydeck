@@ -1114,8 +1114,9 @@ public struct UsageFetcher: Sendable {
                 let start = String(today.prefix(8)) + "01"
                 let url = "https://api.keenable.ai/v1/usage?from=\(start)&to=\(today)"
                 if let (body, response) = try? await quotaRead(url, key: apiKey, xAPIKey: true),
-                   response.statusCode == 200, let window = Self.monthlyAllowance(body, from: start, to: today) {
-                    result.windows.append(window)
+                   response.statusCode == 200, let used = Self.calendarMonthUsage(body, from: start, to: today) {
+                    result.creditsSummary = [result.creditsSummary, "Calendar month (UTC) · \(used.formatted()) credits used"]
+                        .compactMap { $0 }.joined(separator: "\n")
                 }
             }
             return result

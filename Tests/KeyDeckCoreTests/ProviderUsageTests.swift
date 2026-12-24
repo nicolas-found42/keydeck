@@ -83,21 +83,32 @@ struct ProviderUsageTests {
         #expect(empty.wallet?.amount == -1.25)
     }
 
-    @Test func keenableCountsAllKeysAndKeepsAllowanceSeparateFromFunds() throws {
+    @Test func keenableCalendarUsageIsIndependentOfSpendableFunds() throws {
         let data = Data("""
         {"from":"2026-12-01","to":"2026-12-24","keys":[
-          {"credits_total":1000},{"revoked":true,"credits_total":250},{"key_id":null,"credits_total":500}]}
+          {"credits_total":1000},{"revoked":true,"credits_total":250},{"key_id":null,"credits_total":500.25}]}
         """.utf8)
-        let window = try #require(UsageFetcher.monthlyAllowance(data, from: "2026-12-01", to: "2026-12-24"))
-        #expect(window.usedPercent == 1.75)
-        #expect(!window.countsForAutoSwap)
-        #expect(UsageFetcher.monthlyAllowance(data, from: "2026-11-01", to: "2026-12-24") == nil)
+        let used = try #require(UsageFetcher.calendarMonthUsage(data, from: "2026-12-01", to: "2026-12-24"))
+        #expect(used == 1750.25)
+        #expect(UsageFetcher.calendarMonthUsage(data, from: "2026-11-01", to: "2026-12-24") == nil)
         let account = Data("""
         {"account":{"balance":{"available":{"amount_decimal":"0.012","currency":"usd"}}},
         "prices":[{"sku":"search.pro","unit_price":{"amount_decimal":"0.004","currency":"usd"}}]}
         """.utf8)
         let result = UsageFetcher.parseWalletResponse(accountID: UUID(), provider: .keenable, data: account)
         #expect(result.creditsSummary == "≈ 3 Pro searches")
+        #expect(result.windows.isEmpty)
+        #expect(result.wallet?.scale == 400)
+    }
+
+    @Test func keenableBalanceCanExceedTheStandardAllowance() throws {
+        let account = Data(#"{"account":{"balance":{"available":{"amount_decimal":"500","currency":"USD"}}}}"#.utf8)
+        let result = UsageFetcher.parseWalletResponse(accountID: UUID(), provider: .keenable, data: account)
+        var wallet = try #require(result.wallet)
+        #expect(wallet.scale == 500)
+        #expect(wallet.fraction == 1)
+        wallet.peak = 625
+        #expect(wallet.fraction == 0.8)
     }
 
     private func response(_ status: Int = 200, _ headers: [String: String] = [:]) -> HTTPURLResponse {

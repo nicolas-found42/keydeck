@@ -5,8 +5,12 @@ public struct WalletBalance: Codable, Hashable, Sendable {
     public let currency: String
     public var peak: Double
 
+    public var standardAllowance: Double?
+
+    public var scale: Double { max(peak, standardAllowance ?? 0) }
+
     public var fraction: Double {
-        peak > 0 ? min(1, max(0, amount / peak)) : 0
+        scale > 0 ? min(1, max(0, amount / scale)) : 0
     }
 
     public func formatted(_ value: Double) -> String {
@@ -143,23 +147,25 @@ extension UsageFetcher {
             return "\(whole.formatted()) \(label)"
         }
         var result = UsageSnapshot(accountID: accountID, status: amount <= 0 ? .warning : .ok)
-        result.wallet = WalletBalance(amount: amount, currency: currency.uppercased(), peak: max(0, amount))
+        // Keenable combines free and purchased funds. The standard allowance sets
+        // a reference scale only. A larger observed balance expands the scale.
+        let standardUSD = provider == .keenable && currency.uppercased() == "USD"
+        result.wallet = WalletBalance(amount: amount, currency: currency.uppercased(),
+                                      peak: max(0, amount), standardAllowance: standardUSD ? 400 : nil)
         if !estimates.isEmpty { result.creditsSummary = "≈ " + estimates.joined(separator: " or ") }
         return result
     }
 
-    static func monthlyAllowance(_ data: Data, from: String, to: String) -> QuotaWindow? {
+    static func calendarMonthUsage(_ data: Data, from: String, to: String) -> Decimal? {
         struct Usage: Decodable {
-            struct Key: Decodable { let credits_total: Double }
+            struct Key: Decodable { let credits_total: Decimal }
             let keys: [Key]
             let from, to: String
         }
         guard let usage = try? JSONDecoder().decode(Usage.self, from: data),
               usage.from == from, usage.to == to, usage.keys.allSatisfy({ $0.credits_total >= 0 }) else { return nil }
-        let used = usage.keys.reduce(0) { $0 + $1.credits_total }
-        let remaining = max(0, 100_000 - used)
-        return QuotaWindow(id: "keenable-month", label: "Monthly free credits (est.)",
-                           usedPercent: used / 1000, detailText: "\(remaining.formatted()) / 100,000",
-                           countsForAutoSwap: false)
+        // The billing cycle can start on any day. Calendar totals cannot tell us
+        // how many free credits are left in the current billing cycle.
+        return usage.keys.reduce(Decimal.zero) { $0 + $1.credits_total }
     }
 }
