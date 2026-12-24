@@ -61,6 +61,9 @@ final class AppStore {
 
     var manifest: AppManifest
     var snapshots: [UUID: UsageSnapshot] = [:]
+    var groqSelection: [UUID: String] = [:]
+    var groqSamples: [UUID: UsageSnapshot] = [:]
+    var invalidGroqHeaders: Set<UUID> = []
     var lastSyncResult: EnvSyncResult?
     var shadowingWarnings: [ShadowingWarning] = []
     var recentEvents: [String] = []
@@ -153,7 +156,7 @@ final class AppStore {
         let removed = manifest.providers.remove(at: idx)
         for account in removed.accounts {
             try? vault.deleteSecret(for: account.id)
-            snapshots.removeValue(forKey: account.id)
+            clearUsage(account.id)
         }
         persistAndSync()
     }
@@ -206,6 +209,7 @@ final class AppStore {
             if !trimmed.isEmpty {
                 do {
                     try vault.setSecret(trimmed, for: accountID)
+                    clearUsage(accountID)
                     let usageOnly = manifest.providers[pIdx].kind == .metaMuse && trimmed.hasPrefix("dca:")
                     manifest.providers[pIdx].accounts[aIdx].keyHint = usageOnly ? "Meta device session" : AccountEntry.makeHint(from: trimmed)
                     manifest.providers[pIdx].accounts[aIdx].usageOnly = usageOnly ? true : nil
@@ -234,7 +238,7 @@ final class AppStore {
         guard let pIdx = manifest.providers.firstIndex(where: { $0.id == providerID }) else { return }
         manifest.providers[pIdx].accounts.removeAll { $0.id == accountID }
         try? vault.deleteSecret(for: accountID)
-        snapshots.removeValue(forKey: accountID)
+        clearUsage(accountID)
         if manifest.providers[pIdx].activeAccountID == accountID {
             manifest.providers[pIdx].activeAccountID = manifest.providers[pIdx].accounts.first {
                 $0.enabled && !$0.isUsageOnly
@@ -352,6 +356,30 @@ final class AppStore {
 
     // MARK: - Usage Refresh & 99% Sticky Auto-Swap
 
+    private func clearUsage(_ id: UUID) {
+        snapshots[id] = nil
+        groqSelection[id] = nil
+        groqSamples[id] = nil
+        invalidGroqHeaders.remove(id)
+        UserDefaults.standard.removeObject(forKey: "walletPeak.\(id)")
+    }
+
+    private func storeUsage(_ snapshot: UsageSnapshot, for account: AccountEntry) {
+        guard manifest.providers.contains(where: { $0.accounts.contains(account) }) else { return }
+        var updated = snapshot
+        if var wallet = updated.wallet {
+            let defaults = UserDefaults.standard
+            let key = "walletPeak.\(account.id)"
+            let previous = defaults.dictionary(forKey: key)
+            if previous?["currency"] as? String == wallet.currency {
+                wallet.peak = max(wallet.peak, previous?["amount"] as? Double ?? 0)
+            }
+            defaults.set(["amount": wallet.peak, "currency": wallet.currency], forKey: key)
+            updated.wallet = wallet
+        }
+        snapshots[account.id] = updated
+    }
+
     func refreshAllUsage(includeInactiveGroq: Bool = true) async {
         guard !isRefreshing else { return }
         isRefreshing = true
@@ -367,7 +395,7 @@ final class AppStore {
 
         let jobs: [(ProviderConfig, AccountEntry, String)] = manifest.providers.flatMap { provider in
             provider.accounts.compactMap { account in
-                if account.isUsageOnly && !account.enabled { return nil }
+                if !account.enabled && (account.isUsageOnly || provider.isHuggingFace) { return nil }
                 if provider.kind == .groq,
                    !account.enabled || (!includeInactiveGroq && account.id != provider.activeAccount?.id) {
                     return nil
@@ -391,17 +419,19 @@ final class AppStore {
         }
 
         for snap in results {
-            snapshots[snap.accountID] = snap
+            if let job = jobs.first(where: { $0.1.id == snap.accountID }) {
+                storeUsage(snap, for: job.1)
+            }
         }
 
         evaluateAutoSwaps()
     }
 
     func refreshUsage(for provider: ProviderConfig, account: AccountEntry) async {
-        if !account.enabled && (provider.kind == .groq || account.isUsageOnly) { return }
+        if !account.enabled && (provider.kind == .groq || provider.isHuggingFace || account.isUsageOnly) { return }
         guard let key = try? vault.secret(for: account.id) else { return }
         let snap = await fetcher.fetchUsage(provider: provider, account: account, apiKey: key)
-        snapshots[account.id] = snap
+        storeUsage(snap, for: account)
         evaluateAutoSwaps()
     }
 

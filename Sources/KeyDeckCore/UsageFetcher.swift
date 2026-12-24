@@ -43,6 +43,7 @@ public struct UsageFetcher: Sendable {
         case .mistral:
             return await fetchMistral(accountID: account.id, apiKey: trimmedKey)
         case .custom:
+            if provider.isHuggingFace { return await fetchHuggingFace(accountID: account.id, apiKey: trimmedKey) }
             return UsageSnapshot(
                 accountID: account.id,
                 creditsSummary: "Synced via \(provider.primaryEnvVar)",
@@ -814,26 +815,19 @@ public struct UsageFetcher: Sendable {
 
     // MARK: - Groq
 
+    // Metadata only. A completion, even one token, spends a model request.
     private func fetchGroq(accountID: UUID, apiKey: String) async -> UsageSnapshot {
-        let model = "openai/gpt-oss-20b"
-        var request = URLRequest(url: URL(string: "https://api.groq.com/openai/v1/chat/completions")!)
-        request.httpMethod = "POST"
-        request.timeoutInterval = 12
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try? JSONSerialization.data(withJSONObject: [
-            "model": model,
-            "messages": [["role": "user", "content": "Ping"]],
-            "max_completion_tokens": 1,
-            "reasoning_effort": "low",
-        ])
-
         do {
-            let (_, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                return UsageSnapshot(accountID: accountID, status: .error, errorMessage: "No HTTP response")
+            let (data, response) = try await quotaRead("https://api.groq.com/openai/v1/models", key: apiKey)
+            guard response.statusCode == 200 else {
+                return UsageSnapshot(accountID: accountID, status: .error,
+                                     errorMessage: "Groq model list unavailable (HTTP \(response.statusCode))")
             }
-            return Self.parseGroqResponse(accountID: accountID, response: http, model: model)
+            let models = try Self.groqModels(data)
+            var result = UsageSnapshot(accountID: accountID, status: models.isEmpty ? .unverified : .ok)
+            result.groqModels = models
+            if models.isEmpty { result.creditsSummary = "No active models reported" }
+            return result
         } catch {
             return UsageSnapshot(accountID: accountID, status: .error, errorMessage: error.localizedDescription)
         }
@@ -861,7 +855,8 @@ public struct UsageFetcher: Sendable {
         ].compactMap { field, label in
             guard let limit = response.value(forHTTPHeaderField: "x-ratelimit-limit-\(field)").flatMap(Int.init),
                   limit > 0,
-                  let remaining = response.value(forHTTPHeaderField: "x-ratelimit-remaining-\(field)").flatMap(Int.init)
+                  let remaining = response.value(forHTTPHeaderField: "x-ratelimit-remaining-\(field)").flatMap(Int.init),
+                  remaining >= 0, remaining <= limit
             else { return nil }
 
             let reset = response.value(forHTTPHeaderField: "x-ratelimit-reset-\(field)")
@@ -907,7 +902,87 @@ public struct UsageFetcher: Sendable {
             seconds += amount * unit
             remainder = remainder[match.range.upperBound...]
         }
-        return !value.isEmpty && seconds.isFinite ? seconds : nil
+        // A pasted value must fit the countdown and describe a plausible reset.
+        return !value.isEmpty && seconds <= 366 * 86_400 ? seconds : nil
+    }
+
+    // MARK: - Read-only quota requests
+
+    // Keep Hub response headers on redirects, and credentials on the original host.
+    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest) async -> URLRequest? { nil }
+    }
+
+    private func quotaRead(_ url: String, key: String, head: Bool = false, xAPIKey: Bool = false) async throws -> (Data, HTTPURLResponse) {
+        guard let url = URL(string: url) else { throw URLError(.badURL) }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        request.httpMethod = head ? "HEAD" : "GET"
+        request.httpShouldHandleCookies = false
+        request.setValue("KeyDeck/1.0", forHTTPHeaderField: "User-Agent")
+        request.setValue(xAPIKey ? key : "Bearer \(key)", forHTTPHeaderField: xAPIKey ? "X-API-Key" : "Authorization")
+        let (data, response) = try await session.data(for: request, delegate: NoRedirect())
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        return (data, http)
+    }
+
+    // MARK: - Hugging Face
+
+    private func fetchHuggingFace(accountID: UUID, apiKey: String) async -> UsageSnapshot {
+        let hub = "https://huggingface.co"
+        let identity: (Data, HTTPURLResponse)
+        do {
+            identity = try await quotaRead(hub + "/api/whoami-v2", key: apiKey)
+        } catch {
+            return UsageSnapshot(accountID: accountID, status: .error, errorMessage: error.localizedDescription)
+        }
+        var usage = HubUsage(accountID: accountID)
+        usage.addRate(identity.1, bucket: "api", label: "Hub API")
+        guard identity.1.statusCode == 200 else {
+            let status = identity.1.statusCode
+            if status == 429 {
+                usage.notes.append("Hub API throttled. Try again after reset.")
+                return usage.snapshot
+            }
+            return UsageSnapshot(accountID: accountID, status: .error, errorMessage: "Hugging Face identity check failed (HTTP \(status))")
+        }
+
+        struct User: Decodable { let name: String }
+        var reads: [(String, String)] = [
+            ("resolvers", hub + "/google-bert/bert-base-uncased/resolve/main/config.json"),
+            ("pages", hub + "/models"),
+            ("ZeroGPU", hub + "/api/spaces/zero-gpu/quota"),
+            ("Credits", hub + "/api/settings/billing/credits"),
+        ]
+        if let user = try? JSONDecoder().decode(User.self, from: identity.0),
+           user.name.wholeMatch(of: /[A-Za-z0-9_-]+/) != nil {
+            reads.append(("Endpoints", "https://api.endpoints.huggingface.cloud/v2/compute/" + user.name))
+        }
+
+        await withTaskGroup(of: (String, Data?, HTTPURLResponse?).self) { group in
+            for (kind, url) in reads {
+                group.addTask {
+                    let result = try? await quotaRead(url, key: apiKey, head: kind == "resolvers" || kind == "pages")
+                    return (kind, result?.0, result?.1)
+                }
+            }
+            for await (kind, data, http) in group {
+                usage.record(kind, data: data, response: http)
+                if ["ZeroGPU", "Credits", "Jobs", "Inference"].contains(kind) {
+                    usage.updateAPIRemaining(http)
+                }
+                if kind == "Credits", http?.statusCode == 200 {
+                    for (name, path) in [("Jobs", "usage/jobs"), ("Inference", "usage-by-inference-session")] {
+                        group.addTask {
+                            let result = try? await quotaRead(hub + "/api/settings/billing/" + path, key: apiKey)
+                            return (name, result?.0, result?.1)
+                        }
+                    }
+                }
+            }
+        }
+        return usage.snapshot
     }
 
     // MARK: - Meta Coding Plan
@@ -1005,72 +1080,49 @@ public struct UsageFetcher: Sendable {
     // MARK: - TinyFish and Keenable
 
     private func fetchWallet(accountID: UUID, provider: ProviderKind, apiKey: String) async -> UsageSnapshot {
-        let endpoint = provider == .tinyFish ? "https://agent.tinyfish.ai/v1/wallet" : "https://api.keenable.ai/v1/billing"
-        var request = URLRequest(url: URL(string: endpoint)!)
-        request.timeoutInterval = 12
-        request.setValue(apiKey, forHTTPHeaderField: "X-API-Key")
-
+        let tiny = provider == .tinyFish
+        let endpoint = tiny ? "https://agent.tinyfish.ai/v1/wallet" : "https://api.keenable.ai/v1/billing"
         do {
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                return UsageSnapshot(accountID: accountID, status: .error, errorMessage: "No HTTP response")
-            }
-            if provider == .tinyFish, http.statusCode == 404 {
+            let (data, http) = try await quotaRead(endpoint, key: apiKey, xAPIKey: true)
+            if tiny, http.statusCode == 404 {
                 return UsageSnapshot(accountID: accountID, creditsSummary: "Wallet unavailable · Check the TinyFish dashboard", status: .unverified)
             }
             guard http.statusCode == 200 else {
                 return UsageSnapshot(accountID: accountID, status: .error, errorMessage: "Balance check failed (HTTP \(http.statusCode))")
             }
-            return Self.parseWalletResponse(accountID: accountID, provider: provider, data: data)
+            var result = Self.parseWalletResponse(accountID: accountID, provider: provider, data: data)
+            guard result.wallet != nil else { return result }
+            let now = Date()
+            let day = Date.ISO8601FormatStyle().year().month().day()
+            let today = now.formatted(day)
+            if tiny {
+                struct Total: Decodable { let total_units: Int }
+                let tomorrow = now.addingTimeInterval(86400).formatted(day)
+                var totals: [String] = []
+                for product in ["search", "fetch"] {
+                    let url = "https://agent.tinyfish.ai/v1/usage?product=\(product)&start_date=\(today)&end_date=\(tomorrow)"
+                    if let (body, response) = try? await quotaRead(url, key: apiKey, xAPIKey: true),
+                       response.statusCode == 200, let total = try? JSONDecoder().decode(Total.self, from: body) {
+                        totals.append("\(total.total_units.formatted()) \(product == "search" ? "searches" : "fetches")")
+                    }
+                }
+                if !totals.isEmpty {
+                    result.creditsSummary = [result.creditsSummary, "Today (UTC) · " + totals.joined(separator: " · ")]
+                        .compactMap { $0 }.joined(separator: "\n")
+                }
+            } else {
+                let start = String(today.prefix(8)) + "01"
+                let url = "https://api.keenable.ai/v1/usage?from=\(start)&to=\(today)"
+                if let (body, response) = try? await quotaRead(url, key: apiKey, xAPIKey: true),
+                   response.statusCode == 200, let used = Self.calendarMonthUsage(body, from: start, to: today) {
+                    result.creditsSummary = [result.creditsSummary, "Calendar month (UTC) · \(used.formatted()) credits used"]
+                        .compactMap { $0 }.joined(separator: "\n")
+                }
+            }
+            return result
         } catch {
             return UsageSnapshot(accountID: accountID, status: .error, errorMessage: error.localizedDescription)
         }
-    }
-
-    static func parseWalletResponse(accountID: UUID, provider: ProviderKind, data: Data) -> UsageSnapshot {
-        struct TinyFishWallet: Decodable {
-            let available_balance: String
-            let currency: String
-        }
-        struct KeenableBilling: Decodable {
-            struct Account: Decodable {
-                struct Balance: Decodable {
-                    struct Available: Decodable {
-                        let amount_decimal: String
-                        let currency: String
-                    }
-                    let available: Available
-                }
-                let balance: Balance
-            }
-            let account: Account?
-        }
-
-        let decoder = JSONDecoder()
-        let amountText: String?
-        let currency: String?
-        if provider == .tinyFish {
-            let wallet = try? decoder.decode(TinyFishWallet.self, from: data)
-            amountText = wallet?.available_balance
-            currency = wallet?.currency
-        } else {
-            let available = (try? decoder.decode(KeenableBilling.self, from: data))?.account?.balance.available
-            amountText = available?.amount_decimal
-            currency = available?.currency
-        }
-        guard let currency, !currency.isEmpty,
-              let amountText, let amount = Double(amountText), amount.isFinite
-        else {
-            return UsageSnapshot(accountID: accountID, creditsSummary: "Account balance unavailable", status: .unverified)
-        }
-
-        // Prepaid balance has no fixed capacity to use as the denominator of a bar.
-        let balance = amount.formatted(.currency(code: currency).precision(.fractionLength(2...6)))
-        return UsageSnapshot(
-            accountID: accountID,
-            creditsSummary: "\(balance) balance",
-            status: amount <= 0 ? .warning : .ok
-        )
     }
 
     // MARK: - Mistral Vibe
@@ -1213,7 +1265,7 @@ public struct UsageFetcher: Sendable {
 
     // MARK: - ISO8601 Date Helper
 
-    private static func parseISO8601(_ value: String?) -> Date? {
+    static func parseISO8601(_ value: String?) -> Date? {
         guard let value, !value.isEmpty else { return nil }
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
