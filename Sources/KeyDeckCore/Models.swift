@@ -164,6 +164,8 @@ public struct ProviderConfig: Codable, Identifiable, Hashable, Sendable {
         self.activeAccountID = activeAccountID ?? accounts.first(where: { !$0.isUsageOnly })?.id
     }
 
+    public var isHuggingFace: Bool { kind == .custom && primaryEnvVar == "HF_TOKEN" }
+
     public var activeAccount: AccountEntry? {
         if let activeAccountID,
            let match = accounts.first(where: { $0.id == activeAccountID && !$0.isUsageOnly }) {
@@ -233,6 +235,8 @@ public struct UsageSnapshot: Codable, Hashable, Sendable {
     public var fetchedAt: Date
     public var windows: [QuotaWindow]
     public var creditsSummary: String?
+    public var wallet: WalletBalance?
+    public var groqModels: [GroqModel]?
     public var balanceDollars: Double?
     public var status: AccountHealth
     public var errorMessage: String?

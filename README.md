@@ -100,13 +100,24 @@ These are the default [export names](#key-storage-and-environment-sync) when add
 | MiniMax | `MINIMAX_API_KEY`, `MINIMAX_CODING_API_KEY` | Five-hour and weekly limits |
 | Firecrawl | `FIRECRAWL_API_KEY` | Credits and tokens |
 | Ollama Cloud | `OLLAMA_CLOUD_API_KEY` | Session and weekly limits, plus account or request totals when available |
-| Groq | `GROQ_API_KEY` | Requests per day and tokens per minute for `openai/gpt-oss-20b` |
+| Groq | `GROQ_API_KEY` | Model context and output limits, Free plan reference, and pasted response quotas |
 | Meta Coding Plan | `META_MUSE_API_KEY`, `META_API_KEY` | Five-hour and weekly allowance for a [Muse Code device session](#meta-api-keys-and-muse-code-allowance) |
-| TinyFish | `TINYFISH_API_KEY` | Wallet balance on supported accounts |
-| Keenable | `KEENABLE_API_KEY` | Available account balance |
+| TinyFish | `TINYFISH_API_KEY` | Wallet, estimated steps or browser minutes, UTC search and fetch totals |
+| Keenable | `KEENABLE_API_KEY` | Available funds, estimated calls and monthly free credits |
+| Hugging Face (custom) | `HF_TOKEN` | Hub windows, ZeroGPU, credits, Jobs, inference sessions and endpoint capacity as permitted |
 | Custom Provider | Set the variable in provider settings | Key storage and environment sync |
 
-Groq samples usage with one small completion per key checked. Scheduled refresh samples the active enabled Groq key. **Refresh Usage** can also sample other enabled Groq keys. [Groq rate-limit headers](https://console.groq.com/docs/rate-limits)
+### Reading the quota bars
+
+**Groq** refresh reads the model catalog without sending a prompt. Choose a model to see its context and output token limits. The Free plan line is a published reference. Check [Organization limits](https://console.groq.com/settings/limits) for your specific caps. For measured requests per day and tokens per minute, copy the HTTP response headers from a call you already made to that model and click **Paste quota headers**. The sample stays in memory until you change models, replace the key or quit. Refresh cannot update it. Reset times require a response date.
+
+![Groq model picker, token limits, organization links and Paste quota headers button](docs/screenshots/groq-limits.png)
+
+**TinyFish and Keenable** report spendable balances without a fixed maximum. A full balance bar marks the highest amount seen for that key on this Mac, starting with the first positive reading. Purchasing estimates assume you spend the entire wallet on one operation at its current price. TinyFish’s separate Hobby search and fetch limits can still apply. Keenable’s second bar estimates the organization’s remaining monthly free credits from usage across all keys. Grants, custom prices and purchased funds can make it differ from the balance.
+
+**Hugging Face** uses the existing custom provider with `HF_TOKEN`. The five-minute windows show the limits returned to KeyDeck’s API, file resolution and web page requests. Refresh itself uses Hub requests. Dimmed bars marked **Past reset** are historical. Billing read permission unlocks additional personal usage, including ZeroGPU and shared credits. Endpoint access is separate. See [Billing](https://huggingface.co/settings/billing) for storage and account-specific limits.
+
+[Provider API research and example readings](docs/research/provider-quotas.md)
 
 ### Launch options
 

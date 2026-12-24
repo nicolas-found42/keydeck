@@ -497,6 +497,8 @@ private struct AccountCard: View {
                         Label(error, systemImage: "exclamationmark.circle")
                             .font(.caption)
                             .foregroundStyle(.red)
+                    } else if provider.isHuggingFace || provider.kind == .groq || snap.wallet != nil {
+                        ProviderUsageView(store: store, provider: provider, snapshot: snap)
                     } else {
                         if let balance = snap.balanceDollars {
                             MoneyBalanceBar(balanceDollars: balance, compact: false)
