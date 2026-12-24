@@ -29,12 +29,12 @@ struct ManagerWindowView: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    store.importDraft = ImportDraft(discovered: store.scanZshenv())
+                    store.importDraft = ImportDraft(discovered: store.discoverKeys())
                 } label: {
-                    Label("Import ~/.zshenv", systemImage: "square.and.arrow.down")
+                    Label("Import Keys", systemImage: "square.and.arrow.down")
                         .labelStyle(.titleAndIcon)
                 }
-                .help("Scan ~/.zshenv and import existing API keys into KeyDeck")
+                .help("Find keys in shell and app configuration")
 
                 Button {
                     store.syncNow()
@@ -137,7 +137,7 @@ struct ManagerWindowView: View {
             set: { if !$0 { store.importDraft = nil } }
         )) {
             if let draft = store.importDraft {
-                ImportZshenvSheet(draft: draft) {
+                ImportKeysSheet(draft: draft) {
                     let chosen = draft.discovered.filter { draft.selectedIDs.contains($0.id) }
                     store.importDiscoveredKeys(chosen)
                     store.importDraft = nil
@@ -353,7 +353,7 @@ struct ManagerWindowView: View {
 
     private var syncAndDiagnosticsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            GroupBox("Universal Env Sync (~/.zshenv + launchctl setenv)") {
+            GroupBox("Universal Env Sync") {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Toggle("Auto-sync on key change or auto-swap", isOn: Binding(
@@ -374,20 +374,36 @@ struct ManagerWindowView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    Text("Writes ~/.config/keydeck/env.zsh (0600), sources it from ~/.zshenv, and runs launchctl setenv so terminal tools, scripts, and GUI apps all read the same active keys.")
+                    Text("Active keys apply to new shells and apps. Restart running tools after switching keys. Sync backs up conflicting settings before updating them.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 .padding(4)
             }
 
-            if !store.shadowingWarnings.isEmpty {
+            let skipped = store.shadowingWarnings.filter(\.inspectionSkipped)
+            if !skipped.isEmpty {
+                DisclosureGroup("Skipped \(skipped.count) app configuration \(skipped.count == 1 ? "file" : "files")") {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(skipped) { file in
+                            Text(file.description)
+                        }
+                        Text("KeyDeck could not check these files for overrides.")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+
+            let issues = store.shadowingWarnings.filter { !$0.inspectionSkipped }
+            if !issues.isEmpty {
                 GroupBox {
                     VStack(alignment: .leading, spacing: 6) {
-                        Label("Shadowing Keys Detected", systemImage: "exclamationmark.triangle.fill")
+                        Label("Environment Sync Needs Attention", systemImage: "exclamationmark.triangle.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.orange)
-                        ForEach(store.shadowingWarnings) { warning in
+                        ForEach(issues) { warning in
                             Text("• \(warning.description)")
                                 .font(.caption)
                         }

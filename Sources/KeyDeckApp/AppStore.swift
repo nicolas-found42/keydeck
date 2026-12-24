@@ -51,7 +51,7 @@ final class ImportDraft {
 
     init(discovered: [DiscoveredEnvKey]) {
         self.discovered = discovered
-        self.selectedIDs = Set(discovered.map(\.id))
+        self.selectedIDs = []
     }
 }
 
@@ -109,6 +109,8 @@ final class AppStore {
                 let interval = max(30, self.manifest.refreshIntervalSeconds)
                 try? await Task.sleep(for: .seconds(interval))
                 guard !Task.isCancelled else { break }
+                // Repair changes to launchctl and the generated file as well as app overrides.
+                if self.manifest.autoSyncEnv && self.hasAnyAccount { self.syncNow() }
                 await self.refreshAllUsage(includeInactiveGroq: false)
             }
         }
@@ -267,10 +269,11 @@ final class AppStore {
         try? vault.secret(for: accountID)
     }
 
-    // MARK: - Import from ~/.zshenv
+    // MARK: - Import
 
-    func scanZshenv() -> [DiscoveredEnvKey] {
-        syncEngine.scanZshenvForKeys()
+    func discoverKeys() -> [DiscoveredEnvKey] {
+        guard let lastSyncResult, let secrets = try? vault.allSecrets() else { return syncEngine.discoverKeys() }
+        return syncEngine.discoverKeys(recovering: Set(lastSyncResult.exportedVariables), excluding: Set(secrets.values))
     }
 
     func importMuseAllowanceFromStdin() {
@@ -335,11 +338,15 @@ final class AppStore {
             if let existingIdx = envMatch ?? kindMatch {
                 let providerID = manifest.providers[existingIdx].id
                 let existingSecrets = manifest.providers[existingIdx].accounts.compactMap { try? vault.secret(for: $0.id) }
-                if existingSecrets.contains(item.value) {
-                    continue
+                if !existingSecrets.contains(item.value) {
+                    let label = manifest.providers[existingIdx].accounts.isEmpty ? "Primary" : "Imported (\(item.envVar))"
+                    addAccount(to: providerID, label: label, apiKey: item.value)
                 }
-                let label = manifest.providers[existingIdx].accounts.isEmpty ? "Primary" : "Imported (\(item.envVar))"
-                addAccount(to: providerID, label: label, apiKey: item.value)
+                if envMatch == nil, !manifest.providers[existingIdx].secondaryEnvVars.contains(item.envVar),
+                   manifest.providers[existingIdx].accounts.contains(where: { (try? vault.secret(for: $0.id)) == item.value }) {
+                    manifest.providers[existingIdx].secondaryEnvVars.append(item.envVar)
+                    persistAndSync()
+                }
             } else {
                 let created = addProvider(
                     kind: item.suggestedKind,
@@ -469,14 +476,20 @@ final class AppStore {
     func syncNow() {
         do {
             let secrets = try vault.allSecrets()
+            let updated = syncEngine.matchingAliases(providers: manifest.providers, secrets: secrets)
+            if updated != manifest.providers {
+                manifest.providers = updated
+                try syncEngine.saveManifest(manifest)
+            }
             let result = try syncEngine.sync(
                 providers: manifest.providers,
                 secrets: secrets,
                 updateLaunchctl: true
             )
             lastSyncResult = result
-            statusError = nil
-            refreshShadowingWarnings()
+            statusError = result.launchctlUpdatedCount == result.exportedVariables.count
+                ? nil : "Some GUI exports failed. Try Sync Env again."
+            shadowingWarnings = result.shadowingWarnings
         } catch {
             statusError = error.localizedDescription
         }
@@ -484,11 +497,11 @@ final class AppStore {
 
     func refreshShadowingWarnings() {
         var vars = Set<String>()
-        for p in manifest.providers {
+        for p in manifest.providers where p.activeAccount?.enabled == true {
             if !p.primaryEnvVar.isEmpty { vars.insert(p.primaryEnvVar) }
             for s in p.secondaryEnvVars where !s.isEmpty { vars.insert(s) }
         }
-        shadowingWarnings = syncEngine.detectShadowingWarnings(managedEnvVars: vars)
+        shadowingWarnings = syncEngine.detectShadowingWarnings(managedEnvVars: vars, providers: manifest.providers)
     }
 
     private func recordEvent(_ message: String) {
