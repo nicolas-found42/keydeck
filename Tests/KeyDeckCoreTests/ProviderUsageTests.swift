@@ -56,6 +56,10 @@ struct ProviderUsageTests {
                                                          accountID: accountID, model: "test"))
         #expect(dated.windows.first?.remainingPercent == 1)
         #expect(dated.windows.first?.resetsAt == Date(timeIntervalSince1970: 3600))
+        let invalid = try #require(UsageFetcher.groqHeaders(
+            headers.replacingOccurrences(of: "1h", with: "99999999999999999999h") +
+                "\nDate: Thu, 01 Jan 1970 00:00:00 GMT", accountID: accountID, model: "test"))
+        #expect(invalid.windows.first?.resetsAt == nil)
         let encoded = try JSONEncoder().encode(dated)
         #expect(!String(decoding: encoded, as: UTF8.self).contains("dont-store-this"))
         #expect(UsageFetcher.groqHeaders("unrelated", accountID: accountID, model: "test") == nil)

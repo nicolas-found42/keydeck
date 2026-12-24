@@ -902,7 +902,8 @@ public struct UsageFetcher: Sendable {
             seconds += amount * unit
             remainder = remainder[match.range.upperBound...]
         }
-        return !value.isEmpty && seconds.isFinite ? seconds : nil
+        // A pasted value must fit the countdown and describe a plausible reset.
+        return !value.isEmpty && seconds <= 366 * 86_400 ? seconds : nil
     }
 
     // MARK: - Read-only quota requests
