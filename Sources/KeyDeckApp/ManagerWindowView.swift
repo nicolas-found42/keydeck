@@ -29,12 +29,12 @@ struct ManagerWindowView: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    store.importDraft = ImportDraft(discovered: store.scanZshenv())
+                    store.importDraft = ImportDraft(discovered: store.discoverKeys())
                 } label: {
-                    Label("Import ~/.zshenv", systemImage: "square.and.arrow.down")
+                    Label("Import Keys", systemImage: "square.and.arrow.down")
                         .labelStyle(.titleAndIcon)
                 }
-                .help("Scan ~/.zshenv and import existing API keys into KeyDeck")
+                .help("Find keys in Zsh and Hermes configuration")
 
                 Button {
                     store.syncNow()
@@ -137,7 +137,7 @@ struct ManagerWindowView: View {
             set: { if !$0 { store.importDraft = nil } }
         )) {
             if let draft = store.importDraft {
-                ImportZshenvSheet(draft: draft) {
+                ImportKeysSheet(draft: draft) {
                     let chosen = draft.discovered.filter { draft.selectedIDs.contains($0.id) }
                     store.importDiscoveredKeys(chosen)
                     store.importDraft = nil

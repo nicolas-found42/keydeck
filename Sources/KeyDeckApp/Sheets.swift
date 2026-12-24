@@ -94,16 +94,16 @@ struct ProviderEditorSheet: View {
     }
 }
 
-struct ImportZshenvSheet: View {
+struct ImportKeysSheet: View {
     @Bindable var draft: ImportDraft
     let onImport: () -> Void
     let onCancel: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Import API Keys from ~/.zshenv")
+            Text("Import Keys")
                 .font(.title3.weight(.semibold))
-            Text("Keys are saved securely into macOS Keychain and managed via ~/.config/keydeck/env.zsh.")
+            Text("Select keys to save in Keychain and share with shells and apps. Sync removes matching overrides from Hermes after saving a backup.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -111,7 +111,7 @@ struct ImportZshenvSheet: View {
                 ContentUnavailableView(
                     "No Importable Keys Found",
                     systemImage: "doc.text.magnifyingglass",
-                    description: Text("No exported *_API_KEY or *_KEY variables were detected in ~/.zshenv.")
+                    description: Text("No literal credentials were found in Zsh or Hermes.")
                 )
                 .frame(height: 200)
             } else {
@@ -128,6 +128,9 @@ struct ImportZshenvSheet: View {
                                 Text(item.suggestedName)
                                     .font(.body.weight(.medium))
                                 Text(item.envVar)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                Text(item.source)
                                     .font(.caption.monospaced())
                                     .foregroundStyle(.secondary)
                             }

@@ -18,7 +18,7 @@ open ./KeyDeck.app
 ```
 
 1. In the KeyDeck window, pick a provider. Choose **Add Provider** if it is missing.
-2. Click **Add Key**, enter a label, paste the provider key, and save. To bring in an existing key, choose **Import ~/.zshenv** and select the entries you want.
+2. Click **Add Key**, enter a label, paste the provider key, and save. To bring in an existing key, choose **Import Keys** and select the entries you want.
 3. Click **Sync Env**. Open a new terminal window or relaunch your coding tool so it can read the provider’s [environment variable](#provider-usage-and-default-variables).
 
 Use the key icon in the macOS menu bar to check usage or reopen the manager with **Manage Keys…**. To keep the app in Applications, drag the built `KeyDeck.app` there from the checkout.
@@ -70,7 +70,28 @@ For available Meta models, run `omp models meta`. See [OMP’s credential docume
 
 ### Fix a tool that uses the wrong key
 
-Check the [active account](#providers-and-active-keys) and the provider’s [exported variable names](#provider-usage-and-default-variables). Click **Sync Env**, then start a fresh shell or relaunch the app you use to start the tool. If the wrong key persists, check the tool’s credential settings for a saved key or a setting that supplies another value. KeyDeck’s manager can flag some overrides in OpenCode and Hermes configuration.
+Check the [active account](#providers-and-active-keys) and the provider’s [exported variable names](#provider-usage-and-default-variables). Add any alternate names your tool uses as secondary variables. Click **Sync Env**, then start a fresh shell or relaunch the app that starts the tool. Existing processes keep their old environment.
+
+Each sync checks the names KeyDeck actually exports, including custom names, aliases and numbered keys. Auto-sync also checks for returning overrides on the background refresh interval.
+
+- In `~/.hermes/.env` and `~/.hermes/profiles/*/.env`, KeyDeck removes assignments for these names so Hermes inherits the active keys.
+- In `~/.zshenv`, `~/.zprofile`, `~/.zshrc` and `~/.zlogin`, KeyDeck sources its exports again after direct overrides. It leaves existing shell commands intact.
+- In `~/.config/opencode/opencode.json`, matching MCP environment variables and provider API keys use `{env:NAME}` references. KeyDeck uses the configured built-in provider ID or a single matching declared environment variable. It leaves ambiguous providers alone.
+
+Before changing an existing configuration file, KeyDeck saves an owner-only copy in `~/.config/keydeck/backups/`. These files contain secrets. To undo a change, turn off auto-sync and restore the relevant copy. Review any later edits first. If a file cannot be updated safely, check the warning in the manager. Project files, other credential stores, explicit command arguments and dynamic shell code can still override inherited values.
+
+### Find keys for other providers
+
+**Import Keys** lists literal keys, tokens, passwords and secrets from the Zsh and Hermes files above, including numbered names. It also offers distinct credentials from Hermes backups for managed names. Choose which entries to share with shells and GUI apps. You can add any other variable name with **Add Provider**.
+
+![Import Keys showing an existing Zsh key and two additional Hermes credentials with their sources](docs/screenshots/import-keys.png)
+
+<details>
+<summary>Earlier import behavior with the same sample files</summary>
+
+![The earlier import sheet found only the Zsh key](docs/screenshots/import-keys-before.png)
+
+</details>
 
 ### Run the test suite
 
@@ -95,11 +116,11 @@ These are the default [export names](#key-storage-and-environment-sync) when add
 | --- | --- | --- |
 | OpenCode Go | `OPENCODE_API_KEY`, `OPENCODE_GO_API_KEY` | Five-hour, weekly, and monthly limits |
 | OpenRouter | `OPENROUTER_API_KEY` | Key limit for a capped key, or credit balance for an uncapped key when accessible |
-| Z.ai (GLM) | `ZAI_API_KEY` | Token windows and tool usage limits |
+| Z.ai (GLM) | `ZAI_API_KEY`, `GLM_API_KEY` | Token windows and tool usage limits |
 | Mistral Vibe | `MISTRAL_API_KEY` | Vibe and API budgets when the key can read billing data |
 | MiniMax | `MINIMAX_API_KEY`, `MINIMAX_CODING_API_KEY` | Five-hour and weekly limits |
 | Firecrawl | `FIRECRAWL_API_KEY` | Credits and tokens |
-| Ollama Cloud | `OLLAMA_CLOUD_API_KEY` | Session and weekly limits, plus account or request totals when available |
+| Ollama Cloud | `OLLAMA_CLOUD_API_KEY`, `OLLAMA_API_KEY` | Session and weekly limits, plus account or request totals when available |
 | Groq | `GROQ_API_KEY` | Model context and output limits, Free plan reference, and pasted response quotas |
 | Meta Coding Plan | `META_MUSE_API_KEY`, `META_API_KEY` | Five-hour and weekly allowance for a [Muse Code device session](#meta-api-keys-and-muse-code-allowance) |
 | TinyFish | `TINYFISH_API_KEY` | Wallet, estimated steps or browser minutes, UTC search and fetch totals |

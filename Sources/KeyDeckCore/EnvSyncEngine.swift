@@ -5,6 +5,7 @@ public struct EnvSyncResult: Sendable {
     public var envFilePath: String
     public var zshenvPatched: Bool
     public var launchctlUpdatedCount: Int
+    public var shadowingWarnings: [ShadowingWarning] = []
     public var syncedAt: Date
 
     public init(
@@ -69,7 +70,7 @@ public struct EnvSyncEngine: Sendable {
 
         for provider in providers {
             let enabledAccounts = provider.accounts.filter { $0.enabled && !$0.isUsageOnly }
-            guard let active = provider.activeAccount,
+            guard let active = provider.activeAccount, active.enabled,
                   let activeSecret = secrets[active.id],
                   !activeSecret.isEmpty,
                   provider.kind != .metaMuse || !activeSecret.hasPrefix("dca:")
@@ -132,11 +133,11 @@ public struct EnvSyncEngine: Sendable {
         let content = renderEnvFile(exports: exports)
 
         let tempURL = configDirectory.appendingPathComponent(".env.zsh.tmp.\(UUID().uuidString)")
-        try content.write(to: tempURL, atomically: true, encoding: .utf8)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
+        defer { try? fm.removeItem(at: tempURL) }
+        try Self.writePrivate(content, to: tempURL)
 
         if fm.fileExists(atPath: envFileURL.path) {
-            _ = try fm.replaceItemAt(envFileURL, withItemAt: tempURL)
+            _ = try fm.replaceItemAt(envFileURL, withItemAt: tempURL, options: .usingNewMetadataOnly)
         } else {
             try fm.moveItem(at: tempURL, to: envFileURL)
         }
@@ -153,13 +154,21 @@ public struct EnvSyncEngine: Sendable {
             }
         }
 
-        return EnvSyncResult(
+        var result = EnvSyncResult(
             exportedVariables: exports.map(\.0),
             envFilePath: envFileURL.path,
             zshenvPatched: patched,
             launchctlUpdatedCount: launchctlCount
         )
+        result.shadowingWarnings = reconcileOverrides(names: Set(result.exportedVariables), providers: providers, apply: true)
+        return result
     }
+
+    static let sourceBlock = """
+    \(beginMarker)
+    [ -f "$HOME/.config/keydeck/env.zsh" ] && source "$HOME/.config/keydeck/env.zsh"
+    \(endMarker)
+    """
 
     public func ensureZshenvSourcesKeyDeck() throws -> Bool {
         let fm = FileManager.default
@@ -170,130 +179,85 @@ public struct EnvSyncEngine: Sendable {
             existing = ""
         }
 
-        let sourceBlock = """
-        \(Self.beginMarker)
-        [ -f "$HOME/.config/keydeck/env.zsh" ] && source "$HOME/.config/keydeck/env.zsh"
-        \(Self.endMarker)
-        """
-
-        if existing.contains(Self.beginMarker) && existing.contains(Self.endMarker) {
+        if existing.contains(Self.sourceBlock) {
             return false
         }
 
-        // Keep a one-time safety backup before first edit
-        let backupURL = configDirectory.appendingPathComponent("zshenv.backup")
-        if !existing.isEmpty && !fm.fileExists(atPath: backupURL.path) {
-            try existing.write(to: backupURL, atomically: true, encoding: .utf8)
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupURL.path)
-        }
-
         let separator = existing.isEmpty || existing.hasSuffix("\n") ? "\n" : "\n\n"
-        let updated = existing + separator + sourceBlock + "\n"
-        try updated.write(to: zshenvURL, atomically: true, encoding: .utf8)
+        let updated = existing + separator + Self.sourceBlock + "\n"
+        if fm.fileExists(atPath: zshenvURL.path) {
+            try replaceOverride(zshenvURL, original: existing, updated: updated)
+        } else {
+            try Self.writePrivate(updated, to: zshenvURL)
+        }
         return true
     }
 
-    /// Scans ~/.zshenv for exported API keys so the user can import them in one click.
-    public func scanZshenvForKeys() -> [DiscoveredEnvKey] {
-        guard let content = try? String(contentsOf: zshenvURL, encoding: .utf8) else {
-            return []
-        }
-
-        var discovered: [DiscoveredEnvKey] = []
-        var seen = Set<String>()
-
-        for rawLine in content.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty, !line.hasPrefix("#") else { continue }
-
-            let stripped = line.hasPrefix("export ")
-                ? String(line.dropFirst("export ".count)).trimmingCharacters(in: .whitespaces)
-                : line
-
-            guard let eqIndex = stripped.firstIndex(of: "=") else { continue }
-            let varName = String(stripped[..<eqIndex]).trimmingCharacters(in: .whitespaces)
-            var rawVal = String(stripped[stripped.index(after: eqIndex)...]).trimmingCharacters(in: .whitespaces)
-
-            guard Self.isValidEnvVarName(varName), !seen.contains(varName) else { continue }
-            guard varName.hasSuffix("_API_KEY") || varName.hasSuffix("_KEY") else { continue }
-            // Skip Anthropic per user preference
-            guard !varName.uppercased().contains("ANTHROPIC") else { continue }
-
-            // Handle special `$(<"$HOME/.config/opencode/go-api-key")` indirection
-            if rawVal.contains("go-api-key") {
-                let goKeyURL = homeDirectory.appendingPathComponent(".config/opencode/go-api-key")
-                if let fileVal = try? String(contentsOf: goKeyURL, encoding: .utf8)
-                    .trimmingCharacters(in: .whitespacesAndNewlines),
-                   !fileVal.isEmpty {
-                    rawVal = fileVal
-                } else {
-                    continue
-                }
-            } else {
-                rawVal = Self.unquoteShellValue(rawVal)
-                if rawVal.isEmpty || rawVal.hasPrefix("$") { continue }
+    /// Existing installations may lack defaults added later. Only adopt verified copies.
+    public func matchingAliases(providers: [ProviderConfig], secrets: [UUID: String]) -> [ProviderConfig] {
+        var updated = providers
+        var claimed = Set(providers.flatMap { [$0.primaryEnvVar] + $0.secondaryEnvVars })
+        let candidates = discoverKeys(paths: hermesFiles)
+        for (index, provider) in providers.enumerated() {
+            guard provider.primaryEnvVar == provider.kind.defaultPrimaryEnvVar,
+                  let active = provider.activeAccount, active.enabled, let key = secrets[active.id] else { continue }
+            for alias in provider.kind.defaultSecondaryEnvVars where !claimed.contains(alias) {
+                guard candidates.contains(where: { $0.envVar == alias && $0.value == key }) else { continue }
+                claimed.insert(alias)
+                updated[index].secondaryEnvVars.append(alias)
             }
-
-            seen.insert(varName)
-            let (kind, name) = Self.classifyEnvVar(varName)
-            discovered.append(
-                DiscoveredEnvKey(
-                    envVar: varName,
-                    value: rawVal,
-                    suggestedKind: kind,
-                    suggestedName: name
-                )
-            )
         }
-
-        return discovered
+        return updated
     }
 
-    /// Detects hardcoded keys in ~/.config/opencode/opencode.json or ~/.hermes/.env
-    /// that would shadow ~/.zshenv.
-    public func detectShadowingWarnings(managedEnvVars: Set<String>) -> [ShadowingWarning] {
-        var warnings: [ShadowingWarning] = []
+    public func scanZshenvForKeys() -> [DiscoveredEnvKey] {
+        discoverKeys(paths: [".zshenv"])
+    }
 
-        // 1. Check ~/.config/opencode/opencode.json for hardcoded opencode-go apiKey
-        let ocJSON = homeDirectory.appendingPathComponent(".config/opencode/opencode.json")
-        if let data = try? Data(contentsOf: ocJSON),
-           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let providers = root["providers"] as? [String: Any],
-           let go = providers["opencode-go"] as? [String: Any],
-           let settings = go["settings"] as? [String: Any],
-           let apiKey = settings["apiKey"] as? String,
-           !apiKey.isEmpty,
-           !apiKey.hasPrefix("{env:") {
-            warnings.append(
-                ShadowingWarning(
-                    sourcePath: ocJSON.path,
-                    variableName: "OPENCODE_API_KEY",
-                    description: "opencode.json has a hardcoded opencode-go apiKey that overrides ~/.zshenv."
-                )
-            )
+    public func discoverKeys(recovering names: Set<String> = [], excluding known: Set<String> = []) -> [DiscoveredEnvKey] {
+        var keys = discoverKeys(paths: shellFiles + hermesFiles)
+        guard !names.isEmpty else { return keys }
+        let directory = configDirectory.appendingPathComponent("backups")
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        let paths = files.filter { $0.contains("-.env-") }.sorted().map { ".config/keydeck/backups/\($0)" }
+        for var entry in discoverKeys(paths: paths) where names.contains(entry.envVar) && !known.contains(entry.value) {
+            guard !keys.contains(where: { $0.envVar == entry.envVar && $0.value == entry.value }) else { continue }
+            entry.source = "Hermes backup"
+            keys.append(entry)
         }
+        return keys
+    }
 
-        // 2. Check ~/.hermes/.env for duplicated managed env vars
-        let hermesEnv = homeDirectory.appendingPathComponent(".hermes/.env")
-        if let content = try? String(contentsOf: hermesEnv, encoding: .utf8) {
-            for rawLine in content.components(separatedBy: .newlines) {
-                let line = rawLine.trimmingCharacters(in: .whitespaces)
-                guard !line.isEmpty, !line.hasPrefix("#"), let eq = line.firstIndex(of: "=") else { continue }
-                let key = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
-                let val = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
-                if !val.isEmpty && managedEnvVars.contains(key) {
-                    warnings.append(
-                        ShadowingWarning(
-                            sourcePath: hermesEnv.path,
-                            variableName: key,
-                            description: "~/.hermes/.env defines \(key), which overrides ~/.zshenv in Hermes."
-                        )
-                    )
+    private func discoverKeys(paths: [String]) -> [DiscoveredEnvKey] {
+        var found: [DiscoveredEnvKey] = []
+        for path in paths {
+            guard let content = try? String(contentsOf: homeDirectory.appendingPathComponent(path), encoding: .utf8),
+                  let records = try? Assignment.parse(content) else { continue }
+            for record in records {
+                let name = record.name
+                guard name.range(of: #"_(?:KEY|TOKEN|SECRET|PASSWORD)(?:_[0-9]+)?$"#, options: .regularExpression) != nil else { continue }
+                let raw = record.rawValue.replacingOccurrences(of: #"\s+#.*$"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespaces)
+                let value: String
+                if raw == #"$(<"$HOME/.config/opencode/go-api-key")"# && path == ".zshenv" {
+                    let file = homeDirectory.appendingPathComponent(".config/opencode/go-api-key")
+                    guard let key = try? String(contentsOf: file, encoding: .utf8) else { continue }
+                    value = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    value = Self.unquoteShellValue(raw)
+                    guard value.range(of: #"[\s$;|&\x60\\'"<>]"#, options: .regularExpression) == nil else { continue }
                 }
+                guard !value.isEmpty, !value.hasPrefix("#"), !found.contains(where: { $0.envVar == name && $0.value == value }) else { continue }
+                let (kind, display) = Self.classifyEnvVar(name)
+                found.append(DiscoveredEnvKey(envVar: name, value: value, suggestedKind: kind,
+                                              suggestedName: display, source: "~/\(path)"))
             }
         }
+        return found
+    }
 
-        return warnings
+    public func detectShadowingWarnings(managedEnvVars: Set<String>, providers: [ProviderConfig] = []) -> [ShadowingWarning] {
+        reconcileOverrides(names: managedEnvVars, providers: providers, apply: false)
     }
 
     // MARK: - Manifest Persistence
@@ -359,7 +323,7 @@ public struct EnvSyncEngine: Sendable {
             return (.opencodeGo, ProviderKind.opencodeGo.displayName)
         case "OPENROUTER_API_KEY":
             return (.openRouter, ProviderKind.openRouter.displayName)
-        case "ZAI_API_KEY", "Z_AI_API_KEY":
+        case "ZAI_API_KEY", "Z_AI_API_KEY", "GLM_API_KEY":
             return (.zai, ProviderKind.zai.displayName)
         case "MISTRAL_API_KEY":
             return (.mistral, ProviderKind.mistral.displayName)
@@ -373,6 +337,8 @@ public struct EnvSyncEngine: Sendable {
             return (.groq, ProviderKind.groq.displayName)
         case "META_MUSE_API_KEY", "META_API_KEY":
             return (.metaMuse, ProviderKind.metaMuse.displayName)
+        case "HF_TOKEN":
+            return (.custom, "Hugging Face")
         case "TINYFISH_API_KEY":
             return (.tinyFish, ProviderKind.tinyFish.displayName)
         case "KEENABLE_API_KEY":

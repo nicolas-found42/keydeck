@@ -53,6 +53,8 @@ public enum ProviderKind: String, Codable, CaseIterable, Sendable, Identifiable 
     public var defaultSecondaryEnvVars: [String] {
         switch self {
         case .opencodeGo: ["OPENCODE_GO_API_KEY"]
+        case .zai: ["GLM_API_KEY"]
+        case .ollamaCloud: ["OLLAMA_API_KEY"]
         case .minimax: ["MINIMAX_CODING_API_KEY"]
         case .metaMuse: ["META_API_KEY"]
         default: []
@@ -307,13 +309,15 @@ public struct ShadowingWarning: Identifiable, Hashable, Sendable {
 }
 
 public struct DiscoveredEnvKey: Identifiable, Hashable, Sendable {
-    public var id: String { envVar }
+    public let id = UUID().uuidString
+    public var source: String
     public var envVar: String
     public var value: String
     public var suggestedKind: ProviderKind
     public var suggestedName: String
 
-    public init(envVar: String, value: String, suggestedKind: ProviderKind, suggestedName: String) {
+    public init(envVar: String, value: String, suggestedKind: ProviderKind, suggestedName: String, source: String = "Environment") {
+        self.source = source
         self.envVar = envVar
         self.value = value
         self.suggestedKind = suggestedKind
